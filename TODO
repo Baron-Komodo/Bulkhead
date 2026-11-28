@@ -8,9 +8,8 @@ X click droit deploy boat
 $ faire animation
 faire music
 $ mettre drapeau
-limiter bateau a ce qu'on a
 X passive income pour éviter de trop dépenser dans le vide
-fix navigation
+X fix navigation
 X checker si les détroit et canaux
 X on ne voit pas les bateaux de marchandises
 X Pour chaque port on peux les améliorer 4 fois avec vie/def/atk et slot augmenté
@@ -24,7 +23,7 @@ X   au début 2 slot + 1 + 1+ 1...
   -7 Torpedo striker: offensive against submarines
   -8 Aéroport: débloque, défense proche amélioré contre bateau, attaque par avions et kamikaze (coute de l'argent)
 
-faire outpost de pirate
+$ faire outpost de pirate
 X faire des recherches liées entre elles comme sur factorio
 X mettre de la vie + def + atk aux ports
 X peut choisir type d'attaque aux bateaux (lourdes => +long, légère - long)
@@ -35,10 +34,12 @@ X peut choisir type d'attaque aux bateaux (lourdes => +long, légère - long)
 )
 
 X peut etre remove les ports super proche
-revoir le système de claim des ports avec de l'or simplement
+X revoir le système de claim des ports avec de l'or simplement
 
 X add health, def, atk to vessels
 les recherches coutent de l'or
-faire un système de nation ou de régions avec généraux etc...
+$ faire un système de nation ou de régions avec généraux etc...
 pensez à ajouter les autres type de bateaux
 drones?
+
+plateformes pétrolières

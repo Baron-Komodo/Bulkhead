@@ -1,3 +1,10 @@
 build
-.claude
-data
+.claude/
+.freebuff/
+data/
+private/
+private/private.key
+private.key
+__pycache__/
+build-debug/
+*.obj

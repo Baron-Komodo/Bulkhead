@@ -44,7 +44,7 @@ class NavalView {
     bool loaded = false;
   };
 
-  Sheet sheets_[8];
+  Sheet sheets_[9];
 };
 
 }  // namespace sea

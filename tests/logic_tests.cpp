@@ -539,27 +539,13 @@ int main() {
   // treasury and an opening hull laid down from the catalogue. Nothing about a power comes
   // from a spawn table - what it has on the water is what it could pay for.
   check(fresh.factions().size() >= 2, "a new game seeds the enemy powers");
-  // Both kinds of hostile share the hull list: the powers' warships and the pirate sentries.
-  // A pirate is a preset hull holding a station - no class, no yard - so only an enemy power's
-  // hull has to name a catalogue class.
+  // Every hostile hull belongs to a power and was laid down from a catalogue class: the pirate
+  // sentries are gone, so there is no second kind of hostile to account for.
   bool everyPowerHasAHome = true;
   bool everyHullIsOwned = true;
   bool everyHullIsClassed = true;
-  bool everyPirateIsStationed = true;
-  size_t pirateHulls = 0;
-  // One slot per NavalModelKind, so indexing this array by a hull kind never runs off its end.
-  int kindCounts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (const BotBoat& boat : fresh.botBoats()) {
     if (boat.owner.empty() || boat.name.empty()) everyHullIsOwned = false;
-    kindCounts[static_cast<int>(boat.kind)] += 1;
-    if (boat.pirate) {
-      ++pirateHulls;
-      if (haversineKm(boat.position, boat.station) > 1.0 || boat.classId != 0 ||
-          boat.homePortId != 0) {
-        everyPirateIsStationed = false;
-      }
-      continue;
-    }
     if (boat.classId == 0 || catalog.navalVesselById(boat.classId) == nullptr) {
       everyHullIsClassed = false;
     }
@@ -574,8 +560,6 @@ int main() {
   check(everyPowerHasAHome, "every power holds the harbour nearest its own waters");
   check(everyHullIsOwned, "every hostile hull names its owner and its own name");
   check(everyHullIsClassed, "every enemy hull was laid down from a catalogue class");
-  check(pirateHulls > 0 && everyPirateIsStationed,
-        "a pirate hull holds its station with no class and no yard");
   check(fresh.botBoats().size() >= fresh.factions().size(),
         "every power starts with something afloat");
   check(fresh.factionOwningPort(kStarterPortId) < 0, "the player's free port is not a power's");
@@ -829,9 +813,8 @@ int main() {
   // it. It must not steam across the sea after a ship that merely exists somewhere: the flat
   // 1200 km hunt radius the bots used to have had a boat off Algiers chasing anything between
   // Gibraltar and Cyprus. A hull is put on a chosen station by saving, editing its position
-  // and reloading, which is the only way to place a ship on an arbitrary patch of water. A
-  // pirate band is the other kind of hostile and never hunts at all, so the probe is anchored
-  // to a power's warship rather than to a sentry that holds station by design.
+  // and reloading, which is the only way to place a ship on an arbitrary patch of water. The
+  // probe is anchored to a power's warship, since those are the only hostile hulls there are.
   {
     int corsairId = 0;
     LatLng corsairStation{0.0, 0.0};
@@ -840,7 +823,6 @@ int main() {
       pick.attach(&catalog, &router);
       pick.newGame();
       for (const BotBoat& boat : pick.botBoats()) {
-        if (boat.pirate) continue;  // a sentry holds station; only an enemy hull hunts
         corsairId = boat.id;
         corsairStation = boat.position;
         break;
@@ -1164,13 +1146,10 @@ int main() {
     check(everyPowerHasAHome, "every power is given a harbour in its own waters");
     check(homesAreDistinct, "the powers do not share a harbour");
 
-    // The opening navy: one hull each, laid down from the catalogue and owned by its power. A
-    // pirate sentry is not part of it - it is a preset hull on a station, with no class and no
-    // yard - so only the powers' hulls are checked here.
+    // The opening navy: one hull each, laid down from the catalogue and owned by its power.
     bool everyHullIsClassed = true;
     bool everyHullIsOwned = true;
     for (const BotBoat& boat : world.botBoats()) {
-      if (boat.pirate) continue;
       if (boat.classId == 0 || catalog.navalVesselById(boat.classId) == nullptr) {
         everyHullIsClassed = false;
       }
@@ -1231,11 +1210,10 @@ int main() {
 
     // An enemy navy is its own money: sinking a hull takes it out of that power's order of
     // battle until it pays for another one. The loss is written into a save and reloaded, which
-    // is how a hull is removed without staging a battle. A pirate has no order of battle, so
-    // the doomed hull is drawn from a power's navy.
+    // is how a hull is removed without staging a battle.
     const BotBoat* doomedBoat = nullptr;
     for (const BotBoat& boat : world.botBoats()) {
-      if (boat.pirate) continue;
+      if (boat.sunk()) continue;  // the loss has to come out of a live navy
       doomedBoat = &boat;
       break;
     }
@@ -1278,150 +1256,71 @@ int main() {
   }
 
   // -----------------------------------------------------------------------
-  std::cout << "\npirates and enemies\n";
+  std::cout << "\nenemy offensives\n";
   {
-    // The two kinds of hostile are not the same thing. A pirate band is a fixed group of hulls
-    // placed on anchor stations: it owns nothing, buys nothing, takes nothing and never leaves
-    // its patch. An enemy power is a player - it holds ports, trades, researches and builds -
-    // and it is not a pirate band.
+    // The only hostile boats on the map are enemy powers' warships. There are no pirates and no
+    // free-floating sentries: every hostile hull names a power, was laid down from a catalogue
+    // class at that power's own yard and burns that power's money.
     GameState sea;
     sea.attach(&catalog, &router);
     sea.newGame();
 
-    check(!pirateBands().empty(), "the fixed pirate roster is not empty");
-    size_t expectedPirates = 0;
-    for (const PirateBand& band : pirateBands()) expectedPirates += band.anchors.size();
-
-    size_t pirateHulls = 0;
-    bool everyPirateOnStation = true;
-    bool everyPirateFliesItsBand = true;
-    bool piratesOwnNothing = true;
-    bool piratesAreArmed = true;
+    bool everyHullIsAPowerHull = true;
+    bool everyHullIsArmed = true;
     for (const BotBoat& boat : sea.botBoats()) {
-      if (!boat.pirate) continue;
-      ++pirateHulls;
-      if (haversineKm(boat.position, boat.station) > 1.0) everyPirateOnStation = false;
-      if (boat.homePortId != 0 || boat.classId != 0) piratesOwnNothing = false;
-      if (boat.armament.empty()) piratesAreArmed = false;
-      bool knownBand = false;
-      for (const PirateBand& band : pirateBands()) {
-        if (band.name == boat.owner) knownBand = true;
-      }
+      bool knownPower = false;
       for (const AIPlayer& power : sea.factions()) {
-        if (power.name == boat.owner) knownBand = false;  // a band is not a power
+        if (power.name == boat.owner) knownPower = true;
       }
-      if (!knownBand) everyPirateFliesItsBand = false;
+      if (!knownPower || boat.classId == 0 || boat.homePortId == 0) everyHullIsAPowerHull = false;
+      if (boat.armament.empty()) everyHullIsArmed = false;
     }
-    check(pirateHulls == expectedPirates, "one hull is placed on every pirate anchor");
-    check(everyPirateOnStation, "a pirate hull starts on its own station");
-    check(everyPirateFliesItsBand,
-          "a pirate hull flies its band's name and is no enemy power's");
-    check(piratesOwnNothing, "a pirate hull has no class and no yard");
-    check(piratesAreArmed, "a pirate sentry is armed, so it can fire from its station");
+    check(!sea.botBoats().empty(), "the enemies put hulls on the map at the start");
+    check(everyHullIsAPowerHull, "every hostile hull is a power's warship from its own yard");
+    check(everyHullIsArmed, "every hostile hull carries its class's guns");
 
-    // A band is static. A minute of the game running - while the powers trade, build and
-    // research around it - must not move a single pirate off the station it was placed on, and
-    // must not make it hunt: it is a fixed obstacle, not a hunter.
-    std::vector<LatLng> stations;
-    for (const BotBoat& boat : sea.botBoats()) {
-      if (boat.pirate) stations.push_back(boat.station);
-    }
-    double clock = 0.0;
-    for (int tick = 0; tick < 240; ++tick) {  // 60 s at a quarter second a tick
-      clock += 250.0;
-      sea.update(clock);
-    }
-    bool stayedPut = true;
-    bool neverHunted = true;
-    size_t seen = 0;
-    for (const BotBoat& boat : sea.botBoats()) {
-      if (!boat.pirate) continue;
-      if (seen >= stations.size() || haversineKm(boat.position, stations[seen]) > 1.0) {
-        stayedPut = false;
-      }
-      if (boat.targetUnitId != 0) neverHunted = false;
-      ++seen;
-    }
-    check(stayedPut && seen == expectedPirates, "a pirate band holds its station over time");
-    check(neverHunted, "a pirate never picks a ship to hunt");
+    // The Medium profile is what the game runs: a build clock, a sortie clock and a reach that
+    // covers the player's theatre.
+    const AIStyle medium = aiStyleFor(AILevel::medium);
+    check(medium.buildIntervalSeconds > 0.0 && medium.attackIntervalSeconds > 0.0,
+          "the medium AI has production and attack clocks");
+    check(medium.raidersPerWave >= 2 && medium.raidReachKm > 0.0,
+          "the medium AI sends a wave of hulls out to reach the player");
+    check(medium.attackIntervalSeconds < aiStyleFor(AILevel::easy).attackIntervalSeconds &&
+              medium.attackIntervalSeconds > aiStyleFor(AILevel::hard).attackIntervalSeconds,
+          "medium sits between easy and hard");
 
-    // A power, by contrast, is dynamic: it earns from its ports and lays hulls down while the
-    // bands sit still. That contrast is the whole point of the split.
-    bool powersBuilt = false;
-    const size_t powerHullsAtStart = sea.botBoats().size() - expectedPirates;
-    for (int tick = 0; tick < 1440 && !powersBuilt; ++tick) {  // six more minutes
-      clock += 250.0;
-      sea.update(clock);
-      size_t powerHulls = 0;
-      for (const BotBoat& boat : sea.botBoats()) {
-        if (!boat.pirate) ++powerHulls;
-      }
-      if (powerHulls > powerHullsAtStart) powersBuilt = true;
-    }
-    check(powersBuilt, "the enemy powers keep building while the pirates sit still");
-
-    // A pirate is a sentry, not a pacifist. It never moves, but a ship laid inside its gun
-    // range is fired on. The hull is put on the pirate's own station through a save, the only
-    // way to place a ship on an arbitrary patch of water, and left in a defensive posture so
-    // anything it takes is the sentry's doing rather than a return shot of its own.
-    LatLng watchStation{0.0, 0.0};
-    int watchPirateId = 0;
-    for (const BotBoat& boat : sea.botBoats()) {
-      if (!boat.pirate) continue;
-      watchPirateId = boat.id;
-      watchStation = boat.station;
-      break;
-    }
-    check(watchPirateId != 0, "a pirate sentry is on the map");
-
+    // The war comes to the player. With one of the player's hulls at sea, the powers' clocks
+    // must eventually launch a sortie: some hull is marked as raiding.
     sea.changeMoney(200000.0);
     std::string yardError;
     check(sea.installPortModule(kStarterPortId, 2, 0, yardError),
-          "fit a shipyard for the sentry probe");
-    bool laidDown = false;
+          "fit a shipyard for the offensive probe");
+    const NavalVessel* probeClass = nullptr;
     for (const NavalVessel& vessel : catalog.navalVessels()) {
       if (vessel.armament.empty()) continue;
-      if (sea.buildNavalUnit(vessel.id, kStarterPortId, 0.0, yardError)) {
-        laidDown = true;
-        break;
-      }
+      probeClass = &vessel;
+      break;
     }
-    check(laidDown, "a hull is available for the sentry probe");
+    check(probeClass != nullptr, "a class is available for the offensive probe");
+    const bool laidDown = probeClass != nullptr &&
+                          sea.buildNavalUnit(probeClass->id, kStarterPortId, 0.0, yardError);
+    check(laidDown, "the player has a hull at sea to be struck at");
 
-    if (laidDown && watchPirateId != 0 && !sea.navalUnits().empty()) {
-      nlohmann::json root = nlohmann::json::parse(sea.saveToJson());
-      nlohmann::json hull = root["navalUnits"].back();
-      hull["lat"] = watchStation.lat;
-      hull["lng"] = watchStation.lng;
-      hull["path"] = nlohmann::json::array();
-      hull["targetBoat"] = 0;
-      root["navalUnits"] = nlohmann::json::array({hull});
-      root["fleets"] = nlohmann::json::array();
-
-      GameState sentry;
-      sentry.attach(&catalog, &router);
-      std::string sentryError;
-      check(sentry.loadFromJson(root.dump(), sentryError, 0.0), "the sentry probe loads");
-
-      const BotBoat* watch = sentry.botBoatById(watchPirateId);
-      check(watch != nullptr && watch->pirate, "the sentry survives the save as a pirate");
-      if (watch != nullptr && !sentry.navalUnits().empty()) {
-        const LatLng heldBefore = watch->position;
-        const float hullBefore = sentry.navalUnits().front().health;
-        const int probeId = sentry.navalUnits().front().id;
-        sentry.setPosture({probeId}, kPostureDefensive);
-        for (int tick = 0; tick < 12; ++tick) sentry.update(1000.0 * (tick + 1));
-
-        const BotBoat* fired = sentry.botBoatById(watchPirateId);
-        const NavalUnit* probe = sentry.navalUnitById(probeId);
-        check(fired != nullptr && haversineKm(fired->position, heldBefore) < 1.0,
-              "a pirate sentry holds its station under fire");
-        check(probe != nullptr && probe->health < hullBefore,
-              "a pirate sentry fires at a ship inside its gun range");
-        check(fired != nullptr && fired->targetUnitId == 0,
-              "a pirate sentry never hunts the ship it shoots at");
+    bool everRaided = false;
+    bool powersBuilt = false;
+    const size_t hullsAtStart = sea.botBoats().size();
+    double clock = 0.0;
+    for (int tick = 0; tick < 1600; ++tick) {  // six and a half minutes
+      clock += 250.0;
+      sea.update(clock);
+      for (const BotBoat& boat : sea.botBoats()) {
+        if (boat.raiding) everRaided = true;
       }
+      if (sea.botBoats().size() > hullsAtStart) powersBuilt = true;
     }
+    check(everRaided, "the medium AI sends hulls out against the player");
+    check(powersBuilt, "the enemy powers keep laying hulls down through the war");
   }
 
   // -----------------------------------------------------------------------
@@ -1483,6 +1382,103 @@ int main() {
       const Port* defended = catalog.portById(portId);
       check(defended != nullptr && defended->equippedArmement.size() == 1,
             "an armed port is not fitted with a second default gun");
+    }
+
+    // The reach a harbour's battery is granted is the one a claimed port's own gun has: the
+    // scraped attack rating hardens the rounds, it does not lengthen the arm.
+    const Armament claimedGun = basicPortArmament();
+    const std::vector<Armament> smallBattery = harbourBattery(20);
+    const std::vector<Armament> bigBattery = harbourBattery(400);
+    check(!smallBattery.empty() && !bigBattery.empty(), "a neutral harbour mans a battery");
+    if (!smallBattery.empty() && !bigBattery.empty()) {
+      checkNear(smallBattery.front().radius, claimedGun.radius, 1e-9,
+                "a small harbour reaches as far as a claimed port's gun");
+      checkNear(bigBattery.front().radius, claimedGun.radius, 1e-9,
+                "a naval base reaches no further than a claimed port's gun");
+      check(bigBattery.front().damage > smallBattery.front().damage,
+            "a bigger harbour still bites harder");
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  std::cout << "launch grace\n";
+  {
+    // A hull is on the water in the frame the yard finishes it. A contested harbour whose
+    // battery covers the home yard must not sink it before the player can steer it: the fresh
+    // launch is left alone for a moment and then becomes a target like any other.
+    GameState launch;
+    launch.attach(&catalog, &router);
+    launch.newGame();
+    launch.changeMoney(1.0e7);
+    std::string launchError;
+    check(launch.installPortModule(kStarterPortId, 2, 0, launchError),
+          "fit a shipyard for the launch probe");
+
+    const Port* home = catalog.portById(kStarterPortId);
+    const Port* quarters = nullptr;
+    double bestKm = 1.0e18;
+    if (home != nullptr) {
+      for (const Port& port : catalog.ports()) {
+        if (port.id == kStarterPortId || !port.hasPosition()) continue;
+        const double km = haversineKm(home->position, port.position);
+        if (km < bestKm) {
+          bestKm = km;
+          quarters = &port;
+        }
+      }
+    }
+    check(quarters != nullptr &&
+              bestKm <= static_cast<double>(weaponRangeKm(basicPortArmament())),
+          "a hostile harbour's battery covers the home yard");
+
+    const NavalVessel* hullClass =
+        catalog.navalVessels().empty() ? nullptr : &catalog.navalVessels().front();
+    if (quarters != nullptr && hullClass != nullptr) {
+      const int quarterId = quarters->id;
+
+      // Contest the harbour with a hull, then put the save into a game with no raiders at all:
+      // with the sea empty but the siege on, anything that hits the next launch is the battery.
+      check(launch.buildNavalUnit(hullClass->id, kStarterPortId,
+                                  navalUnitCost(*hullClass, false), launchError),
+            "lay down the hull that will contest the harbour");
+      if (!launch.navalUnits().empty()) {
+        check(launch.orderNavalUnitsAttackPort({launch.navalUnits().front().id}, quarterId,
+                                               launchError) == 1,
+              "order the hull at the harbour over the road");
+        check(launch.portContested(quarterId), "the harbour over the road is contested");
+      }
+
+      nlohmann::json root = nlohmann::json::parse(launch.saveToJson());
+      root["navalUnits"] = nlohmann::json::array();
+      root["fleets"] = nlohmann::json::array();
+      root["botBoats"] = nlohmann::json::array();
+      root["factions"] = nlohmann::json::array();
+
+      GameState quiet;
+      quiet.attach(&catalog, &router);
+      std::string quietError;
+      check(quiet.loadFromJson(root.dump(), quietError, 0.0), "the launch probe loads");
+      check(quiet.portContested(quarterId), "the contested harbour survives the empty sea");
+
+      check(quiet.buildNavalUnit(hullClass->id, kStarterPortId,
+                                 navalUnitCost(*hullClass, false), quietError),
+            "lay down a fresh hull in the threatened yard");
+      check(quiet.navalUnits().size() == 1, "the new hull is in the game");
+
+      if (quiet.navalUnits().size() == 1) {
+        const int freshId = quiet.navalUnits().front().id;
+        // Two seconds, inside the launch grace: the battery holds its fire.
+        for (int tick = 0; tick < 8; ++tick) quiet.update(250.0 * (tick + 1));
+        const NavalUnit* fresh = quiet.navalUnitById(freshId);
+        check(fresh != nullptr && fresh->health == fresh->maxHealth,
+              "a freshly launched hull is not fired on");
+
+        // Past the grace the harbour engages it like anything else in its waters.
+        for (int tick = 8; tick < 40; ++tick) quiet.update(250.0 * (tick + 1));
+        fresh = quiet.navalUnitById(freshId);
+        check(fresh != nullptr && fresh->health < fresh->maxHealth,
+              "the hull is engaged once the launch grace is over");
+      }
     }
   }
 

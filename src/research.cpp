@@ -39,9 +39,11 @@ const std::vector<Technology>& technologies() {
        "Robotic loading crews turn vessels around faster, shortening every voyage.",
        {60, 140, 280}},
 
-             {"fishing", "Fishing",
+      {"fishing", "Fishing",
        "You can spawn fisher near to your port that will increase your passive income",
        {50, 180, 360}, {}},
+
+
 
               {"boat_armoring1", "Boat Armoring I",
        "Give better defense and resistance to critikal attack for boat",
@@ -79,6 +81,23 @@ const std::vector<Technology>& technologies() {
        {80, 180, 360}},
 
 
+      {"labo", "Marine and Naval laboratory I",
+       "Increase your research point over time",
+       {70, 180, 360}, {"microship"}},
+
+       {"labo2", "Marine and Naval laboratory II",
+       "Increase your research point over time",
+       {70, 180, 360}, {"labo"}},
+
+
+       {"labo3", "Marine and Naval laboratory III",
+       "Increase your research point over time",
+       {70, 180, 360}, {"labo2"}},
+
+       {"labo4", "Marine and Naval laboratory IV",
+       "Increase your research point over time",
+       {70, 180, 360}, {"labo3"}},
+
       {"ballistic", "Ballistic",
        "Starts developping ballistic materials",
        {80, 180, 360}, {"steel"}},
@@ -89,7 +108,7 @@ const std::vector<Technology>& technologies() {
 
 
       {"operated_autocannon", "Remotely operated autocannon",
-       "Autocannon are self managed and will be doing constant average damage to an ennemy",
+       "Autocannon are self managed and will be doing constant average damage to an enemy",
        {80, 180, 360}, {"microship", "rocket"}},
 
 
@@ -157,7 +176,7 @@ const std::vector<Technology>& technologies() {
        {80, 180, 360}, { "microship", "rocket"}},
 
       {"rocket", "Rocket",
-       "Rockets are heavier to load but are doing much more damage to an ennemy",
+       "Rockets are heavier to load but are doing much more damage to an enemy",
        {80, 180, 360}, { "microship", "ballistic"}},
        //ships
 
@@ -217,7 +236,7 @@ const std::vector<Technology>& technologies() {
        {80, 180, 360}, {"radar"}},
 
        {"control_tower", "Control Tower",
-       "Control tower detect ennemy ships from far away",
+       "Control tower detect enemy ships from far away",
        {80, 180, 360}, {"radar", "port_radar"}},
 
 

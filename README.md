@@ -185,11 +185,11 @@ each. Swapping in different hulls is a matter of dropping `.glb` files over the 
 
 ## Rival powers
 
-Three opponents share the world with you, and they are players rather than a raider spawn:
-**Somali Pirate** in the Gulf of Aden, the **Barbary corsairs** off the Maghreb and **Ching
-Shih** in the South China Sea. Each is handed the real harbour nearest its own waters at the
-start of a game — the marker is red, and the port panel names the power that holds it — and
-then lives off the same economy you do:
+Three enemy nations share the world with you. They are the only hostile boats on the map: there
+are no pirates or free-floating raiders, so everything that flies a hostile flag belongs to a
+power with a yard, a purse and a war effort. Each is handed the real harbour nearest its own
+waters at the start of a game — the marker is red, and the port panel names the power that
+holds it — and then lives off the same economy you do:
 
 - **Income.** Every port it holds pays it the same per-port rate yours pay you. Taking one of
   its harbours therefore costs it money as well as a base.
@@ -204,8 +204,10 @@ then lives off the same economy you do:
   which raises its freight and shortens its crossings just as it does for you.
 
 Its navy grows to two hulls per port it holds, plus a flagship, so a power that has lost its
-harbours cannot keep a fleet at sea. Pressing and taking a rival's ports, and their fleets
-coming for yours, is the next step of this layer.
+harbours cannot keep a fleet at sea. A rival's yards keep laying hulls down on a clock, and its
+medium AI sends a pair of them out on a sortie every minute and a half — at the nearest of your
+ships, or at your nearest harbour when the sea is empty — so the war comes to you instead of
+waiting to be found on its own coast.
 
 Saves are written to `savegame.json` beside the executable when that directory is writable, or
 otherwise to `sea-builder-save.json` in your home directory.
@@ -237,6 +239,7 @@ SEA_BUILDER_SCREENSHOT=frame.png SEA_BUILDER_FRAME=90 ./sea_builder
 | `SEA_BUILDER_SCREENSHOT` | Writes the frame at `SEA_BUILDER_FRAME` (default 40) to this path. |
 | `SEA_BUILDER_FRAMES` | Stops after this many frames. |
 | `SEA_BUILDER_WIDTH` / `SEA_BUILDER_HEIGHT` | Window size, defaulting to 1440x860. Set them when running on a smaller display: a drawable smaller than the window clips the right-hand panels out of every capture. |
+| `SEA_BUILDER_RES` | Window size as `WIDTHxHEIGHT`, for the resolution matrix (`1280x720`, `1920x1080`, `2560x1440`). Ignored when `SEA_BUILDER_WIDTH` or `SEA_BUILDER_HEIGHT` is set. |
 
 The `port` screen also upgrades the selected port once and fits a module, so a capture shows a
 filled slot beside the empty ones; `modules` opens the fit-a-module list on top of that (a

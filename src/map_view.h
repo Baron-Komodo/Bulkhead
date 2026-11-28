@@ -26,7 +26,15 @@ class MapView {
   void pan(Vector2 delta);
   void zoomAt(Vector2 screenPoint, float wheel);
   void centerOn(const LatLng& point, float minScale);
+  /// Convert a point in global radar coordinates to geographic coordinates.
+  LatLng radarUnproject(Vector2 point, Rectangle scope) const;
+  /// Convert a world point into the inset's global equirectangular coordinates.
+  Vector2 radarProject(const LatLng& point, Rectangle scope) const;
+  /// The scope rectangle showing the current viewport on a global equirectangular inset.
+  Rectangle radarViewport(Rectangle scope) const;
   void resetView(float scale = 3.0f);
+  /// Sets the zoom directly. The shell's slow chart travel eases the scale with the centre.
+  void setScale(float scale);
 
   /// Screen position of a point, choosing the world copy nearest the view centre.
   Vector2 project(const LatLng& point) const;
@@ -43,6 +51,8 @@ class MapView {
 
   /// Draws the ocean, the landmasses and the coastline strokes.
   void drawWorld() const;
+  /// Coastline rings in unprojected longitude/latitude coordinates for the radar inset.
+  const std::vector<std::vector<Vector2>>& coastRingsForRadar() const { return coastRings_; }
 
   /// Draws a route polyline, cut at the antimeridian so it never runs back across the map.
   void drawRoute(const std::vector<LatLng>& points, Color color, float thickness,

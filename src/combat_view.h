@@ -24,7 +24,12 @@ namespace sea {
 
 class CombatView {
  public:
-  /// Clears every particle and wreck, for a new game or a load.
+  /// Loads the explosion sheets. Needs the window's GL context, so call it once after the
+  /// window exists, the way NavalView::load() does. A sheet that is missing just leaves that
+  /// blast without sprites, and the procedural fireball covers it instead.
+  void load();
+
+  /// Clears every particle, wreck and blast, for a new game or a load. The sheets stay loaded.
   void reset();
 
   /// Turns this frame's combat events into new effects and ages everything already alive.
@@ -57,6 +62,22 @@ class CombatView {
     bool additively = true;  // fire and flashes blend additively; smoke and water do not
   };
 
+  /// Which sheet a blast plays: a round landing on a hull, a hull going down, or a round
+  /// landing on a harbour's defences. A structure burns heavier and longer than a ship.
+  enum class BlastSheet { ShipHit, ShipLost, PortHit };
+
+  /// One blast from the explosion pack: a strip of frames played once, anchored to the world
+  /// and sized in screen pixels like a particle, so it reads the same at every zoom and never
+  /// drifts off the hit when the chart is panned.
+  struct Blast {
+    LatLng anchor;
+    BlastSheet sheet = BlastSheet::ShipHit;
+    float age = 0.0f;
+    float life = 0.5f;
+    float width = 44.0f;  // on-screen width in pixels; the height keeps the sheet's aspect
+    bool flipped = false;
+  };
+
   /// A hull that has gone down: the map stops drawing it, so this keeps it on the surface for a
   /// few seconds and takes it under.
   struct Wreck {
@@ -67,16 +88,25 @@ class CombatView {
     float life = 7.0f;
   };
 
+  /// The frames in a sheet, and the texture behind it (id 0 when the file is missing).
+  static int sheetFrames(BlastSheet sheet);
+  const Texture2D& sheetTexture(BlastSheet sheet) const;
+
   void add(const Particle& particle);
   void emitMuzzle(const LatLng& at, FireCategory category, Delivery delivery, float headingDeg,
                   int mountIndex);
   void emitImpact(const LatLng& at, FireCategory category, Delivery delivery, bool onWater);
+  /// A sprite blast from the explosion pack, with its shock ring and a few sparks. `scale` is
+  /// the weapon's own size factor, so a heavy round throws a wider fireball than a machine gun.
+  void emitBlast(const LatLng& at, BlastSheet sheet, float scale, Delivery delivery);
   void emitProjectileTrail(const Projectile& shot, float deltaSeconds);
   void emitHullSmoke(const LatLng& at, float damageFraction);
 
   float random(float low, float high);
 
   std::vector<Particle> particles_;
+  std::vector<Blast> blasts_;
+  Texture2D sheets_[3] = {};  // indexed by BlastSheet
   std::vector<Wreck> wrecks_;
   std::unordered_map<int, float> smokeTimers_;  // hull id -> seconds to its next smoke puff
   std::unordered_map<int, float> trailTimers_;  // projectile id -> seconds to its next puff

@@ -13,6 +13,8 @@
 #include "rlgl.h"
 #include <vector>
 #include "ui.h"
+#include "ui/ui_core.h"
+#include "ui/ui_input.h"
 
 namespace {
 
@@ -37,12 +39,34 @@ int main() {
   // The window size can be overridden so the screenshot automation can run on a display
   // smaller than the default 1440x860 (a drawable smaller than the window would clip the
   // right-hand panels out of every capture).
-  InitWindow(envInt("SEA_BUILDER_WIDTH", 1440), envInt("SEA_BUILDER_HEIGHT", 860),
+  // SEA_BUILDER_RES holds the resolution matrix from the UI master prompt (1280x720,
+  // 1920x1080, 2560x1440, ...). It sets both axes, unless WIDTH or HEIGHT was given
+  // explicitly, which keeps the existing single-axis recipe working.
+  int windowWidth = envInt("SEA_BUILDER_WIDTH", 1440);
+  int windowHeight = envInt("SEA_BUILDER_HEIGHT", 860);
+  const char* resolution = std::getenv("SEA_BUILDER_RES");
+  if (resolution != nullptr && std::getenv("SEA_BUILDER_WIDTH") == nullptr &&
+      std::getenv("SEA_BUILDER_HEIGHT") == nullptr) {
+    int matrixWidth = 0;
+    int matrixHeight = 0;
+    if (std::sscanf(resolution, "%dx%d", &matrixWidth, &matrixHeight) == 2 &&
+        matrixWidth >= 320 && matrixHeight >= 240) {
+      windowWidth = matrixWidth;
+      windowHeight = matrixHeight;
+    }
+  }
+  InitWindow(windowWidth, windowHeight,
              ("Ocean Builder - " + random()).c_str());
   SetTargetFPS(60);
 
   sea::App app;
   app.init();
+
+  // The UI subsystem's per-frame context: pointer identity, hover/press capture, screen
+  // routing and the named layout zones. The screens still draw themselves for now; this is
+  // the frame they will be migrated into, one screen at a time.
+  sea::ui::UIContext uiContext;
+  sea::ui::UI_Init(uiContext);
 
   // Scripted smoke test: SEA_BUILDER_DEMO claims ports and plots a route, and
   // SEA_BUILDER_SCREENSHOT saves a frame to disk, so the game can be exercised without a
@@ -57,36 +81,46 @@ int main() {
   int frame = 0;
   double secondTimer = 0.0;
 
-    Image cursor = LoadImage(sea::App::cursor.c_str());
-    Texture2D texture = LoadTextureFromImage(cursor);
-    UnloadImage(cursor);
-    HideCursor();
-    // Vector2 ballPosition = { -100.0f, -100.0f };
-    // Color ballColor = DARKBLUE;
+  // The pointer is loaded once, in both of its artworks: the arrow for ordinary use and the
+  // attack reticle for anything hostile under it. The old code read only the path current at
+  // startup, so switching to the reticle never took effect. ESC is reserved for the pause
+  // menu, so it must not also close the window.
+  const Texture2D basicCursor = LoadTexture("data/cursor/basic.png");
+  const Texture2D attackCursor = LoadTexture("data/cursor/attack.png");
+  HideCursor();
 
+  // InitAudioDevice();              // Initialize audio device
+  //  Music music = LoadMusicStream("data/audio/Rule Britannia.mp3");
+  //  PlayMusicStream(music);
+  //  float volume = 0.8f;            // Default audio volume [0.0f..1.0f]
 
-
-      // InitAudioDevice();              // Initialize audio device
-    //  Music music = LoadMusicStream("data/audio/Rule Britannia.mp3");
-    //  PlayMusicStream(music);
-    //  float volume = 0.8f;            // Default audio volume [0.0f..1.0f]
+  SetExitKey(KEY_NULL);
     //  SetMusicVolume(music, volume);
 
 
+  bool tutorial = true;
+  app.launchTuto();
 
   while (!app.shouldClose()) {
     // UpdateMusicStream(music);  // no stream until the audio device is initialised above
 
-
     // Elapsed time since the window opened, in milliseconds: the game clock every voyage
     // is measured against.
     const double nowMs = GetTime() * 1000.0;
+
+    // One UI frame: the pointer is read once and every widget hit-tests against the same
+    // snapshot, so a frame can never see two different mouse positions.
+    sea::ui::InputState uiInput;
+    sea::ui::ReadInput(uiInput);
+    sea::ui::UI_BeginFrame(uiContext, GetScreenWidth(), GetScreenHeight(), GetFrameTime(),
+                           nowMs, uiInput);
 
 
 
     if (demo && frame == 2) app.debugDemo();
     if (startVoyage && demo && frame == 6) app.debugStartVoyage();
     if (screen != nullptr && frame == 8) app.debugShowScreen(screen);
+
 
     BeginDrawing();
     // std::cout << std::to_string(GetFrameTime()) << " " << std::to_string(nowMs) << std::endl;
@@ -99,7 +133,11 @@ int main() {
     // Trigger each second, but only once the start menu has handed over to the game.
     if (secondTimer >= 1.0) {
         secondTimer -= 1.0;
-        if (app.isPlaying()) app.game_.changeMoney(app.game_.passiveIncomePerSecond());
+        if (app.isPlaying()){
+          app.game_.changeMoney(app.game_.passiveIncomePerSecond());
+          app.game_.changeResearchPoint(app.game_.passiveResearchPoint());
+        }
+
     }
 
     app.draw();
@@ -110,22 +148,26 @@ int main() {
       TakeScreenshot(screenshot);
     }
 
-    //cursor
+    // The frame picks whichever artwork the interface asked for this frame: the arrow by
+    // default, the reticle whenever a hostile target sits under the pointer.
+    const Texture2D& texture =
+        sea::App::cursor.find("attack") != std::string::npos ? attackCursor : basicCursor;
     const Vector2 mouse = GetMousePosition();
-
-    // The pointer is part of the shell, so it is drawn at the same enlarged scale as the
-    // rest of the icon art.
     const float cursorScale = 1.0f;
     // DrawTextureEx places the texture's top-left corner at the position, which leaves the
-    // art hanging down-right of the real pointer. Shift by half the scaled size so the art
-    // is centred on the mouse.
+    // art hanging down-right of the real pointer. Shift by its own hot-third so the tip
+    // stays on the true pointer position, and cast a one-pixel drop so the white artwork
+    // stays legible over chart paper.
     const Vector2 cursorOffset = {texture.width * cursorScale * 0.38f,
                                   texture.height * cursorScale * 0.31f};
+    DrawTextureEx(texture, {mouse.x - cursorOffset.x + 1.0f, mouse.y - cursorOffset.y + 1.0f},
+                  0.0f, cursorScale, Color{0, 0, 0, 90});
     DrawTextureEx(texture, {mouse.x - cursorOffset.x, mouse.y - cursorOffset.y}, 0.0f,
                   cursorScale, WHITE);
 
     // DrawCircleV(GetMousePosition(), 40, ballColor);
 
+    sea::ui::UI_EndFrame(uiContext);
     EndDrawing();
 
 
@@ -142,6 +184,9 @@ int main() {
     if (stopFrame > 0 && frame > stopFrame) break;
   }
 
+  sea::ui::UI_Shutdown();
+  UnloadTexture(basicCursor);
+  UnloadTexture(attackCursor);
   CloseWindow();
   return 0;
 }

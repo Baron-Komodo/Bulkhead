@@ -283,6 +283,7 @@ bool Catalog::loadCountryCodes(const std::string& path) {
   if (!rows.is_array()) return false;
 
   countryNames_.clear();
+  countryIsoByName_.clear();
   for (const auto& row : rows) {
     std::string iso2 = row.value("country_iso2", std::string());
     const std::string name = row.value("country_name", std::string());
@@ -293,6 +294,7 @@ bool Catalog::loadCountryCodes(const std::string& path) {
     // country reads before a historical variant.
     countryNames_.emplace(std::move(iso2), name);
   }
+  for (const auto& entry : countryNames_) countryIsoByName_.emplace(entry.second, entry.first);
 
   return !countryNames_.empty();
 }
@@ -362,6 +364,11 @@ std::string Catalog::countryNameFor(const std::string& iso2) const {
                  [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
   const auto found = countryNames_.find(key);
   return found == countryNames_.end() ? std::string() : found->second;
+}
+
+std::string Catalog::iso2ForCountryName(const std::string& name) const {
+  const auto found = countryIsoByName_.find(name);
+  return found == countryIsoByName_.end() ? std::string() : found->second;
 }
 
 const CountryTrade* Catalog::tradeFor(const std::string& countryCode) const {

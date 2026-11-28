@@ -274,18 +274,11 @@ Armament basicPortArmament() {
 }
 
 // A neutral harbour's own guns. The scraped `attack` rating (10 to about 200) is the only
-// figure the data gives a port to shoot with, so it is turned into two numbers: how far the
-// battery reaches and how hard one round of it lands. A major base therefore covers more water
-// and bites harder than a fishing quay, and the fight reads differently from port to port.
+// figure the data gives a port to shoot with, so it decides how hard one round of the battery
+// lands: a major base bites harder than a fishing quay. It does not decide the reach - a
+// neutral harbour's guns cover the same approaches as a claimed port's own battery, so the
+// two sides fight on the same terms.
 
-/// Reach the battery starts from, in nautical miles, before the port's rating stretches it.
-/// The catalogue's radius is nautical miles, so this is about 220 km once weaponRangeKm is
-/// done with it - the same waters a claimed port's machine gun already covers.
-constexpr float kHarbourBaseReachNm = 8.0f;
-/// Reach one point of the port's `attack` rating adds, in nautical miles.
-constexpr float kHarbourReachPerAttackNm = 0.05f;
-/// The longest reach any port's battery is granted, so a data outlier cannot cover an ocean.
-constexpr float kHarbourMaxReachNm = 40.0f;
 /// Share of the port's `attack` rating one round of the battery carries. Taken whole the
 /// rating would out-shoot every hull afloat several times over; this leaves a harbour able to
 /// hurt a squadron without drowning it.
@@ -301,7 +294,9 @@ std::vector<Armament> harbourBattery(int attack) {
   gun.damage = std::max(2.0f, rating * kHarbourRoundDamageShare);
   gun.power = rating;
   gun.ammo = kHarbourMagazine;
-  gun.radius = std::min(kHarbourMaxReachNm, kHarbourBaseReachNm + rating * kHarbourReachPerAttackNm);
+  // The same reach a claimed port's machine gun has: the attack rating hardens the guns, it
+  // does not lengthen their arm.
+  gun.radius = kPortBatteryRangeNm;
   // A shore battery shoots at hulls; it carries no torpedo tubes and no depth charges.
   gun.is_efficient_against_ships = true;
   gun.is_efficient_against_submarine = false;

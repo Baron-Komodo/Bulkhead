@@ -99,9 +99,18 @@ constexpr double kBotRepathSeconds = 1.5;
 
 /// A ship lying within this distance of its home yard can take on ammunition again.
 constexpr double kRearmRadiusKm = 90.0;
+
+/// How close a sortie has to get to the point it was sent to before it counts as arrived and
+/// the hull holds the water there instead of steaming on.
+constexpr double kRaidArrivalKm = 120.0;
 /// Rounds a dry mount takes on per second while rearming. It is deliberately quick: the point
 /// is that a fleet has to go home between fights, not that the player waits at a dock.
 constexpr float kRearmRoundsPerSecond = 35.0f;
+
+/// How long a freshly launched hull is left alone by an enemy harbour's battery. A ship is on
+/// the water in the frame the yard finishes it, so without this the first salvo of a besieged
+/// port within reach lands before the player has seen the new hull.
+constexpr float kNavalLaunchGraceSeconds = 3.0f;
 
 /// A repair alongside a quay is worked in steps rather than applied in one go, so the hull
 /// visibly welds back together over a few seconds the way a refit would.
@@ -156,6 +165,9 @@ void advanceAlongPath(LatLng& position, std::vector<LatLng>& path, double budget
     const LatLng next = path.front();
     const double legKm = haversineKm(from, next);
 
+    double heading = 0.0;
+    if (mapHeadingDegrees(from, next, heading)) headingDeg = heading;
+
     if (legKm <= 1e-6) {
       position = next;
       path.erase(path.begin());
@@ -170,9 +182,6 @@ void advanceAlongPath(LatLng& position, std::vector<LatLng>& path, double budget
       position = {from.lat + (next.lat - from.lat) * t, from.lng + (next.lng - from.lng) * t};
       budget = 0.0;
     }
-
-    double heading = 0.0;
-    if (mapHeadingDegrees(from, position, heading)) headingDeg = heading;
   }
 }
 
@@ -288,38 +297,6 @@ double navalUnitCost(const NavalVessel& vessel, bool sameNation) {
   return std::round(cost);
 }
 
-const std::vector<PirateBand>& pirateBands() {
-  // Fixed data: three bands, each holding a patch of water. A band's name is what its hulls
-  // fly on the map, and each anchor is one sentry: where it sits, which way it faces and which
-  // hull sprite it draws. Nothing else about a pirate is stored - it has no economy to run and
-  // no harbour to sail from, so these stations are its whole story.
-  static const std::vector<PirateBand> kBands = {
-      {"Somali Pirate",
-       {
-           {"Sea Wolf", {12.09, 53.29}, 90.0, NavalModelKind::frigate},
-           {"Coral Fang", {17.03, 50.23}, 75.0, NavalModelKind::other},
-           {"Monsoon", {11.06, 55.29}, 200.0, NavalModelKind::cruiser},
-           {"Salt Dhow", {18.08, 51.15}, 45.0, NavalModelKind::patrol},
-           {"Pearl Ghost", {10.10, 52.30}, 45.0, NavalModelKind::patrol},
-       }},
-      {"Barbary corsairs",
-       {
-           {"Barbary Falcon", {37.82, 3.10}, 90.0, NavalModelKind::patrol},
-           {"Sirocco", {39.15, 5.89}, 75.0, NavalModelKind::other},
-           {"Scimitar", {38.14, 9.85}, 200.0, NavalModelKind::frigate},
-           {"Sea Ghoul", {41.31, 7.65}, 45.0, NavalModelKind::frigate},
-       }},
-      {"Ching Shih",
-       {
-           {"Red Banner", {29.03, 128.60}, 90.0, NavalModelKind::cruiser},
-           {"Dragon Tail", {27.08, 132.53}, 75.0, NavalModelKind::patrol},
-           {"Typhoon", {26.30, 124.61}, 200.0, NavalModelKind::frigate},
-           {"Junk Raider", {21.83, 125.26}, 45.0, NavalModelKind::patrol},
-       }},
-  };
-  return kBands;
-}
-
 const std::vector<EnemyPower>& enemyPowers() {
   // The nations a game is played against, and the waters each is seeded in. A power is handed
   // the real harbour nearest its waters as its capital and lives off that port's economy from
@@ -332,12 +309,247 @@ const std::vector<EnemyPower>& enemyPowers() {
   return kPowers;
 }
 
+AIStyle aiStyleFor(AILevel level) {
+  // One table, three postures. Easy lets a rival build slowly and raid rarely; Medium lays a
+  // hull down every half minute and sends a pair out every minute and a half; Hard keeps the
+  // yards hot and the sorties larger. The reach is how far a power will look for something of
+  // the player's to strike, so an easy AI stays in its own theatre.
+  switch (level) {
+    case AILevel::easy:
+      return {/*build=*/45.0, /*attack=*/150.0, /*raiders=*/1, /*reach=*/6000.0};
+    case AILevel::hard:
+      return {/*build=*/20.0, /*attack=*/50.0, /*raiders=*/3, /*reach=*/20000.0};
+    case AILevel::medium:
+    default:
+      return {/*build=*/kFactionBuildIntervalSeconds, /*attack=*/90.0, /*raiders=*/2,
+              /*reach=*/12000.0};
+  }
+}
+
 void GameState::attach(Catalog* catalog, SeaRouter* router) {
   catalog_ = catalog;
   router_ = router;
 }
 
-void GameState::newGame() {
+std::string GameState::playerCountryName() const {
+  if (catalog_ == nullptr) return playerCountryIso2_;
+  const std::string name = catalog_->countryNameFor(playerCountryIso2_);
+  return name.empty() ? playerCountryIso2_ : name;
+}
+
+int GameState::bestPortInCountry(const std::string& countryIso2, int excludePortId) const {
+  if (catalog_ == nullptr || countryIso2.empty()) return 0;
+  auto rank = [](const std::string& harbourSize) {
+    if (harbourSize == "L") return 4;
+    if (harbourSize == "M") return 3;
+    if (harbourSize == "S") return 2;
+    if (harbourSize == "V") return 1;
+    return 0;
+  };
+
+  int best = 0;
+  int bestRank = -1;
+  double bestValue = -1.0;
+  for (const Port& port : catalog_->ports()) {
+    if (port.country != countryIso2 || !port.hasPosition() || port.id == excludePortId) continue;
+    const int portRank = rank(port.harborSize);
+    if (portRank > bestRank || (portRank == bestRank && port.buyPrice > bestValue)) {
+      bestRank = portRank;
+      bestValue = port.buyPrice;
+      best = port.id;
+    }
+  }
+  return best;
+}
+
+std::string GameState::defaultCountryForRegion(Region region) const {
+  if (catalog_ == nullptr) return "FR";
+  for (const std::string& iso2 : preferredNations(region)) {
+    if (bestPortInCountry(iso2) != 0) return iso2;
+  }
+  for (const Port& port : catalog_->ports()) {
+    if (port.country.empty() || !port.hasPosition()) continue;
+    if (regionForCountryIso2(port.country) == region) return port.country;
+  }
+  return "FR";
+}
+
+int GameState::starterPortForCommission(Region region, const std::string& countryIso2) const {
+  // The default European commission keeps the fixed Nantes berth the game has always opened
+  // with; any other flag nation is handed its own largest harbour.
+  if (region == Region::Europe && countryIso2 == "FR" && catalog_ != nullptr &&
+      catalog_->portById(kStarterPortId) != nullptr) {
+    return kStarterPortId;
+  }
+  const int best = bestPortInCountry(countryIso2);
+  return best != 0 ? best : kStarterPortId;
+}
+
+std::string GameState::pickRivalNation(Region region) const {
+  if (catalog_ == nullptr) return std::string();
+
+  auto available = [&](const std::string& iso2) {
+    const int portId = bestPortInCountry(iso2, kStarterPortId);
+    return portId != 0 && factionOwningPort(portId) < 0 && !portOwned(portId);
+  };
+
+  // The rival is the nation of the theatre whose harbour lies nearest the player's own coast:
+  // the neighbour across the water, not a random power on the far side of the region. That
+  // keeps a commission readable and a new game reproducible.
+  const Port* home = catalog_->portById(starterPortId_);
+  std::string nearest;
+  double nearestKm = 1.0e18;
+  for (const std::string& iso2 : preferredNations(region)) {
+    if (!available(iso2)) continue;
+    const Port* port = catalog_->portById(bestPortInCountry(iso2, kStarterPortId));
+    const double km =
+        home != nullptr && port != nullptr ? haversineKm(home->position, port->position) : 0.0;
+    if (nearest.empty() || km < nearestKm) {
+      nearest = iso2;
+      nearestKm = km;
+    }
+  }
+  if (!nearest.empty()) return nearest;
+
+  // No preferred nation has a free harbour left in this theatre: fall back to any country of
+  // the region the catalogue gives a berth.
+  for (const Port& port : catalog_->ports()) {
+    if (port.country.empty() || !port.hasPosition()) continue;
+    if (regionForCountryIso2(port.country) != region) continue;
+    if (!available(port.country)) continue;
+    const double km = home != nullptr ? haversineKm(home->position, port.position) : 0.0;
+    if (nearest.empty() || km < nearestKm) {
+      nearest = port.country;
+      nearestKm = km;
+    }
+  }
+  return nearest;
+}
+
+bool GameState::hullFromHomeRegion(int classId) const {
+  if (catalog_ == nullptr) return false;
+  const NavalVessel* klass = catalog_->navalVesselById(classId);
+  if (klass == nullptr || klass->origin.empty()) return false;
+  return regionForCountryName(*catalog_, klass->origin) == playerRegion_;
+}
+
+std::vector<int> GameState::homeRegionPortIds() const {
+  std::vector<int> ids;
+  if (catalog_ == nullptr) return ids;
+  for (const int portId : claimedPorts_) {
+    const Port* port = catalog_->portById(portId);
+    if (port == nullptr) continue;
+    if (regionForCountryIso2(port->country) == playerRegion_) ids.push_back(portId);
+  }
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+int GameState::homeRegionPortCount() const {
+  return static_cast<int>(homeRegionPortIds().size());
+}
+
+std::vector<int> GameState::homeRegionUnitIds() const {
+  std::vector<int> ids;
+  for (const NavalUnit& unit : navalUnits_) {
+    if (unit.sunk() || !hullFromHomeRegion(unit.classId)) continue;
+    ids.push_back(unit.id);
+  }
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+int GameState::homeRegionHullCount() const {
+  return static_cast<int>(homeRegionUnitIds().size());
+}
+
+double GameState::regionTradeMultiplier() const {
+  const double perPort =
+      0.02 * static_cast<double>(homeRegionPortCount()) * government_.solidarity();
+  return 1.0 + std::min(0.30, perPort) + government_.tradeBonus();
+}
+
+float GameState::unitDamageMultiplier(int unitId) const {
+  double bonus = government_.damageBonus();
+  const NavalUnit* unit = navalUnitById(unitId);
+  if (unit != nullptr && hullFromHomeRegion(unit->classId)) {
+    bonus += std::min(0.25, 0.015 * static_cast<double>(homeRegionHullCount()) *
+                                government_.solidarity());
+  }
+  return fleetBuffMultiplier(unitId, AdmiralBuff::Damage) *
+         static_cast<float>(1.0 + bonus);
+}
+
+float GameState::unitDefenseMultiplier(int unitId) const {
+  double bonus = government_.defenceBonus();
+  const NavalUnit* unit = navalUnitById(unitId);
+  if (unit != nullptr && hullFromHomeRegion(unit->classId)) {
+    bonus += std::min(0.25, 0.015 * static_cast<double>(homeRegionHullCount()) *
+                                government_.solidarity());
+  }
+  return fleetBuffMultiplier(unitId, AdmiralBuff::Defense) *
+         static_cast<float>(1.0 + bonus);
+}
+
+RegionStanding GameState::regionStanding() const {
+  RegionStanding standing;
+  if (catalog_ == nullptr) return standing;
+  auto count = [&](int portId) {
+    const Port* port = catalog_->portById(portId);
+    if (port == nullptr) return;
+    ++standing.ports[static_cast<int>(regionForCountryIso2(port->country))];
+    ++standing.total;
+  };
+  for (const int portId : claimedPorts_) count(portId);
+  for (const AIPlayer& power : factions_) {
+    for (const int portId : power.portIds) count(portId);
+  }
+  return standing;
+}
+
+double GameState::ministerReplaceCost(Office office) const {
+  const GovernmentMember* member = government_.memberFor(office);
+  return member != nullptr ? static_cast<double>(member->appointmentCost) : 900.0;
+}
+
+bool GameState::replaceMinister(Office office, std::string& error) {
+  if (catalog_ == nullptr) {
+    error = "No game data loaded.";
+    return false;
+  }
+  const double cost = ministerReplaceCost(office);
+  if (money_ < cost) {
+    error = "The treasury cannot cover the appointment.";
+    return false;
+  }
+
+  // A successor is drawn by the same cabinet generator, so the seat is always filled by a
+  // citizen of the same theatre; only the person and their traits change.
+  const Government fresh = formGovernment(playerRegion_, playerCountryIso2_, *catalog_,
+                                          static_cast<unsigned>(rng_()));
+  const GovernmentMember* successor = fresh.memberFor(office);
+  if (successor == nullptr) {
+    error = "No successor could be found.";
+    return false;
+  }
+
+  money_ -= cost;
+  GovernmentMember member = *successor;
+  int nextId = 1;
+  for (const GovernmentMember& seated : government_.members()) {
+    nextId = std::max(nextId, seated.id + 1);
+  }
+  member.id = nextId;
+  const std::string line = std::string(officeTitle(office)) + " handed to " + member.fullName() +
+                           " of " + member.nationality + " for " + moneyText(cost) + ".";
+  government_.setMember(std::move(member));
+  messages_.push_back(line);
+  return true;
+}
+
+void GameState::newGame() { newGame(Region::Europe, "FR"); }
+
+void GameState::newGame(Region region, const std::string& countryIso2) {
   money_ = kBaseMoney;
   research_ = Research{};
   researchPoints_ = 0;
@@ -360,57 +572,41 @@ void GameState::newGame() {
   clockOriginMs_ = 0.0;
   lastGameTimeMs_ = 0.0;
 
+  // The commission: the theatre the player represents and the flag nation inside it. No two
+  // powers ever claim the same region, which is enforced when the rivals are seeded.
+  playerRegion_ = region;
+  playerCountryIso2_ = countryIso2.empty() ? defaultCountryForRegion(region) : countryIso2;
+  std::transform(playerCountryIso2_.begin(), playerCountryIso2_.end(), playerCountryIso2_.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+  starterPortId_ = starterPortForCommission(playerRegion_, playerCountryIso2_);
+  government_ = catalog_ != nullptr
+                    ? formGovernment(playerRegion_, playerCountryIso2_, *catalog_,
+                                     static_cast<unsigned>(rng_()))
+                    : Government{};
+
   if (catalog_ != nullptr && catalog_->vesselById(kStarterVesselId) != nullptr) {
     ownedVessels_.insert(kStarterVesselId);
   }
 
-  // The player is handed one harbour for free, so a new game starts with a berth to sail from
-  // and a quay to lay hulls down at instead of an empty treasury and no way to earn. It is
-  // Nantes for now; change kStarterPortId to hand out a different one.
+  // The player is handed the commission's own harbour for free, so a new game starts with a
+  // berth to sail from and a quay to lay hulls down at instead of an empty treasury and no way
+  // to earn.
   if (catalog_ != nullptr) {
-    if (Port* starter = catalog_->portByIdM(kStarterPortId)) {
-      claimedPorts_.insert(kStarterPortId);
+    if (Port* starter = catalog_->portByIdM(starterPortId_)) {
+      claimedPorts_.insert(starter->id);
       ensurePortArmament(*starter);
     }
   }
 
 
-  // The two kinds of opponent, seeded into the same hull list. Any hulls from a previous game
-  // are dropped first, so a restart cannot leave two hulls sharing an id.
+  // The enemy powers, seeded into an empty hull list: any hulls from a previous game are dropped
+  // first, so a restart cannot leave two hulls sharing an id. Each power is given the real
+  // harbour nearest its own waters, an opening hull there and a treasury, and from then on it is
+  // an opponent with an economy like the player's. It buys everything it has, and its hulls are
+  // the only hostile boats on the map.
   botBoats_.clear();
   nextBoatId_ = 1;
-  // The pirate bands, one sentry per anchor: fixed obstacles on their own water that never
-  // move and own nothing. They are not players and are not in the faction roster.
-  seedPirates();
-  // The enemy powers, one per nation: each is given the real harbour nearest its own waters, an
-  // opening hull there and a treasury, and from then on it is an opponent with an economy like
-  // the player's. It buys everything it has; nothing is placed on an anchor for it.
   seedFactions();
-}
-
-void GameState::seedPirates() {
-  if (catalog_ == nullptr) return;
-
-  // Placed hull by hull on the band's stations. Nothing here is bought: a pirate hull is preset
-  // data armed from its kind, owned by the band, with no class and no yard, so it can never be
-  // reinforced, replaced or rearmed by an economy - it holds its patch until it is sunk.
-  for (const PirateBand& band : pirateBands()) {
-    for (const Anchor& anchor : band.anchors) {
-      BotBoat boat;
-      boat.id = nextBoatId_++;
-      boat.name = anchor.name;
-      boat.owner = band.name;
-      boat.pirate = true;
-      boat.classId = 0;    // a kind's own preset, not a class it was laid down from
-      boat.homePortId = 0; // no yard: a pirate band never rearms at a port
-      boat.position = anchor.position;
-      boat.station = anchor.position;
-      boat.headingDeg = anchor.heading;
-      boat.kind = anchor.kind;
-      fitBotArmament(boat);
-      botBoats_.push_back(std::move(boat));
-    }
-  }
 }
 
 std::vector<int> GameState::ownedPortIds() const {
@@ -423,6 +619,26 @@ std::vector<int> GameState::ownedVesselIds() const {
   std::vector<int> ids(ownedVessels_.begin(), ownedVessels_.end());
   std::sort(ids.begin(), ids.end());
   return ids;
+}
+
+
+int GameState::passiveResearchPoint() const {
+  int base = 0;
+  if (isTechAcquired("labo4")){
+    base = 20;
+  }else if (isTechAcquired("labo3")){
+    base = 15;
+  }else if (isTechAcquired("labo2")){
+    base = 10;
+  }else if (isTechAcquired("labo")){
+    base = 5;
+  }
+
+  // Every second home-region harbour supports half a research point, scaled by the cabinet's
+  // own research programme and by how well the government holds the theatre together.
+  const double regional = 0.5 * static_cast<double>(homeRegionPortCount()) *
+                          government_.solidarity() * (1.0 + government_.researchBonus());
+  return base + std::max(0, static_cast<int>(std::floor(regional)));
 }
 
 double GameState::passiveIncomePerSecond() const {
@@ -761,6 +977,7 @@ bool GameState::buildNavalUnit(int classId, int portId, double cost, std::string
   unit.health = unit.maxHealth;
   unit.defense = vessel->defense;
   unit.fireOrder = kFireAuto;
+  unit.launchGrace = kNavalLaunchGraceSeconds;
   fitMounts(unit, *vessel);
 
   navalUnits_.push_back(std::move(unit));
@@ -800,6 +1017,12 @@ bool GameState::orderNavalUnit(int unitId, const LatLng& target, std::string& er
     return false;
   }
   course.erase(course.begin());  // the current position is not a waypoint
+  if (!course.empty()) {
+    double initialHeading = 0.0;
+    if (mapHeadingDegrees(unit->position, course.front(), initialHeading)) {
+      unit->headingDeg = initialHeading;
+    }
+  }
   unit->path = std::move(course);
   // Steering somewhere new is also a retreat: the ship stops shooting at whatever it was
   // engaging, otherwise it would sail away while still trading broadsides with a distant hull.
@@ -1572,35 +1795,53 @@ void GameState::seedFactions() {
   nextMerchantRunId_ = 1;
   if (catalog_ == nullptr) return;
 
-  // Every power is given the real harbour closest to its own waters, skipping the player's free
-  // port and any harbour another power already holds. From there on it lives off what that port
-  // and its trade earn: there is no anchor to respawn at and no hidden income.
-  const std::vector<EnemyPower>& roster = enemyPowers();
-  for (size_t index = 0; index < roster.size(); ++index) {
-    const EnemyPower& entry = roster[index];
+  const AIStyle style = aiStyleFor(kAILevel);
 
+  // One theatre per rival, never the player's: the whole commission is built on each power
+  // representing a different region. The theatres are ordered by how close they lie to the
+  // player's own harbour, so the first opponent is the neighbour sharing your waters and the
+  // powers further out arrive as the war widens.
+  const Port* home = catalog_->portById(starterPortId_);
+  double regionKm[kRegionCount];
+  for (int i = 0; i < kRegionCount; ++i) regionKm[i] = 1.0e18;
+  for (const Port& port : catalog_->ports()) {
+    if (!port.hasPosition()) continue;
+    const int index = static_cast<int>(regionForCountryIso2(port.country));
+    const double km = home != nullptr ? haversineKm(home->position, port.position) : 0.0;
+    regionKm[index] = std::min(regionKm[index], km);
+  }
+
+  std::vector<Region> theatres;
+  for (int i = 0; i < kRegionCount; ++i) {
+    const Region region = static_cast<Region>(i);
+    if (region != playerRegion_) theatres.push_back(region);
+  }
+  std::stable_sort(theatres.begin(), theatres.end(), [&](Region a, Region b) {
+    return regionKm[static_cast<int>(a)] < regionKm[static_cast<int>(b)];
+  });
+
+  for (const Region region : theatres) {
+    if (factions_.size() >= 3) break;
+    const std::string iso2 = pickRivalNation(region);
+    if (iso2.empty()) continue;
+    const int homePort = bestPortInCountry(iso2, kStarterPortId);
+    if (homePort == 0 || factionOwningPort(homePort) >= 0 || portOwned(homePort)) continue;
+
+    const size_t index = factions_.size();
     AIPlayer power;
-    power.name = entry.name;
+    power.region = region;
+    power.countryIso2 = iso2;
+    power.countryName = catalog_->countryNameFor(iso2);
+    power.name = power.countryName.empty() ? iso2 : power.countryName;
     power.money = kBaseMoney;
-    // Staggered clocks, so three rivals do not all sail, build and research on the same tick.
+    // Staggered clocks, so three rivals do not all sail, build, research and strike on the
+    // same tick. The build and attack clocks come from the AI level's profile.
     power.tradeTimer = kFactionTradeIntervalSeconds * (1.0 + 0.35 * static_cast<double>(index));
-    power.buildTimer = kFactionBuildIntervalSeconds * (1.0 + 0.5 * static_cast<double>(index));
+    power.buildTimer = style.buildIntervalSeconds * (1.0 + 0.5 * static_cast<double>(index));
     power.researchTimer =
         kFactionResearchIntervalSeconds * (1.0 + 0.25 * static_cast<double>(index));
-
-    const LatLng waters = entry.waters;
-    int bestPort = 0;
-    double bestKm = 1.0e18;
-    for (const Port& port : catalog_->ports()) {
-      if (port.id == kStarterPortId || !port.hasPosition()) continue;
-      if (factionOwningPort(port.id) >= 0) continue;
-      const double km = haversineKm(waters, port.position);
-      if (km < bestKm) {
-        bestKm = km;
-        bestPort = port.id;
-      }
-    }
-    if (bestPort != 0) power.portIds.push_back(bestPort);
+    power.attackTimer = style.attackIntervalSeconds * (0.75 + 0.25 * static_cast<double>(index));
+    power.portIds.push_back(homePort);
 
     factions_.push_back(std::move(power));
   }
@@ -1803,6 +2044,7 @@ void GameState::updateFactions(double dtSeconds) {
   // advanced by at most a couple of seconds a tick.
   const double tick = std::min(std::max(0.0, dtSeconds), 2.0);
   const double now = lastGameTimeMs_;
+  const AIStyle style = aiStyleFor(kAILevel);
 
   for (size_t index = 0; index < factions_.size(); ++index) {
     AIPlayer& power = factions_[index];
@@ -1819,8 +2061,17 @@ void GameState::updateFactions(double dtSeconds) {
 
     power.buildTimer -= tick;
     if (power.buildTimer <= 0.0) {
-      power.buildTimer = kFactionBuildIntervalSeconds;
+      power.buildTimer = style.buildIntervalSeconds;
       buildFactionShip(static_cast<int>(index));
+    }
+
+    // The war effort, on the AI level's clock: every so often a power looks for the nearest
+    // thing of the player's and sends a wave of hulls at it, so the rival takes the war to the
+    // player instead of only answering traffic that wanders into its own waters.
+    power.attackTimer -= tick;
+    if (power.attackTimer <= 0.0) {
+      power.attackTimer = style.attackIntervalSeconds;
+      launchFactionOffensive(static_cast<int>(index));
     }
 
     power.researchTimer -= tick;
@@ -1831,6 +2082,72 @@ void GameState::updateFactions(double dtSeconds) {
   }
 
   advanceMerchantRuns(now);
+}
+
+bool GameState::launchFactionOffensive(int factionIndex) {
+  if (catalog_ == nullptr || factionIndex < 0 ||
+      factionIndex >= static_cast<int>(factions_.size())) {
+    return false;
+  }
+  const AIPlayer& power = factions_[static_cast<size_t>(factionIndex)];
+  const int homePortId = factionHomePort(factionIndex);
+  const Port* home = homePortId != 0 ? catalog_->portById(homePortId) : nullptr;
+  if (home == nullptr || !home->hasPosition()) return false;
+
+  // What to strike: the nearest of the player's ships, or, when the sea is empty of them, the
+  // player's nearest harbour. A medium AI does not sit on its own coast waiting to be found.
+  const AIStyle style = aiStyleFor(kAILevel);
+  LatLng target{0.0, 0.0};
+  bool found = false;
+  double bestKm = style.raidReachKm;
+  for (const NavalUnit& unit : navalUnits_) {
+    if (unit.sunk()) continue;
+    const double km = haversineKm(home->position, unit.position);
+    if (km < bestKm) {
+      bestKm = km;
+      target = unit.position;
+      found = true;
+    }
+  }
+  if (!found) {
+    bestKm = style.raidReachKm;
+    for (const int portId : ownedPortIds()) {
+      const Port* port = catalog_->portById(portId);
+      if (port == nullptr || !port->hasPosition()) continue;
+      const double km = haversineKm(home->position, port->position);
+      if (km < bestKm) {
+        bestKm = km;
+        target = port->position;
+        found = true;
+      }
+    }
+  }
+  if (!found) return false;
+
+  // The wave: the power's hulls that are not already hunting or raiding, nearest its yard
+  // first. They are not ordered to a specific ship - a raiding hull steams to the raid point
+  // and picks up whatever of the player's it finds on the way, which is what makes a sortie an
+  // offensive rather than a one-frame order.
+  std::vector<BotBoat*> candidates;
+  for (BotBoat& boat : botBoats_) {
+    if (boat.sunk() || boat.owner != power.name) continue;
+    if (boat.raiding || boat.targetUnitId != 0) continue;
+    candidates.push_back(&boat);
+  }
+  std::stable_sort(candidates.begin(), candidates.end(), [&](const BotBoat* a, const BotBoat* b) {
+    return haversineKm(home->position, a->position) < haversineKm(home->position, b->position);
+  });
+
+  int sent = 0;
+  for (BotBoat* boat : candidates) {
+    if (sent >= style.raidersPerWave) break;
+    boat->raiding = true;
+    boat->raidTarget = target;
+    boat->path.clear();
+    boat->repathTimer = 0.0;
+    ++sent;
+  }
+  return sent > 0;
 }
 
 void GameState::advanceNavalUnits(double dtSeconds) {
@@ -1974,17 +2291,6 @@ void GameState::advanceBotBoats(double dtSeconds) {
       continue;
     }
 
-    // A pirate holds its station. It has no yard to return to and no quarrel to pursue, so the
-    // hunt, the retreat and the rearm below - an enemy power's war effort - are not a pirate's:
-    // it sits where it was placed and shoots what comes inside its own gun range (see fire).
-    if (boat.pirate) {
-      boat.path.clear();
-      boat.targetUnitId = 0;
-      boat.retaliating = false;
-      boat.evading = false;
-      continue;
-    }
-
     const double reach = static_cast<double>(engagementRangeKm(boat.armament, kFireAuto));
     const double huntRadius = botHuntRadiusKm(reach);
     // A boat that was shot at holds its answer across a longer leash than one that merely
@@ -2019,6 +2325,26 @@ void GameState::advanceBotBoats(double dtSeconds) {
       if (target != nullptr) boat.targetUnitId = target->id;
     }
     if (target == nullptr) {
+      // Nothing of the player's inside the lookouts. A hull out on a sortie keeps steaming
+      // toward the point its power sent it to, so an offensive crosses open water instead of
+      // stopping at the edge of the power's own patch; once it arrives it holds there.
+      if (boat.raiding) {
+        if (boat.repathTimer > 0.0) boat.repathTimer -= dtSeconds;
+        if (haversineKm(boat.position, boat.raidTarget) > kRaidArrivalKm) {
+          if (boat.path.empty() && boat.repathTimer <= 0.0) {
+            std::vector<LatLng> course = navalCourse(boat.position, boat.raidTarget);
+            if (course.size() >= 2) {
+              course.erase(course.begin());
+              boat.path = std::move(course);
+            }
+            boat.repathTimer = kBotRepathSeconds;
+          }
+          advanceAlongPath(boat.position, boat.path, boat.speedKmPerSecond * dtSeconds,
+                           boat.headingDeg);
+          continue;
+        }
+        boat.raiding = false;
+      }
       boat.path.clear();
       boat.evading = false;
       // Nothing to hunt: a hull back at its own yard takes on ammunition there, so a rival's
@@ -2168,6 +2494,11 @@ void GameState::updateCombat(double dtSeconds) {
       unit.underFireTimer = std::max(0.0f, unit.underFireTimer - static_cast<float>(step));
       if (unit.underFireTimer == 0.0f) unit.lastAttackerBoatId = 0;
     }
+    // A hull just off the slip is spared the enemy's shore batteries for a moment, so a ship
+    // the player has just paid for is not sunk at the quay before it can be steered.
+    if (unit.launchGrace > 0.0f) {
+      unit.launchGrace = std::max(0.0f, unit.launchGrace - static_cast<float>(step));
+    }
   }
   for (BotBoat& boat : botBoats_) {
     for (size_t i = 0; i < boat.mounts.size(); ++i) {
@@ -2314,7 +2645,7 @@ void GameState::updateCombat(double dtSeconds) {
             portSalvo.bearingDeg = bearing;
             // The bombardment is the player's own order, so the player pays for it.
             portSalvo.paysForRounds = true;
-            portSalvo.damageMultiplier = fleetBuffMultiplier(unit.id, AdmiralBuff::Damage);
+            portSalvo.damageMultiplier = unitDamageMultiplier(unit.id);
             portSalvo.rangeMultiplier = fleetBuffMultiplier(unit.id, AdmiralBuff::Range);
             fireSalvo(klass->armament, unit.mounts, portPlan, portSalvo);
           }
@@ -2358,17 +2689,16 @@ void GameState::updateCombat(double dtSeconds) {
       // running cost of keeping a fleet at sea. The salvo skips such a mount and tries the
       // next in the plan, so a cheap gun still speaks while the missile waits for funds.
       salvo.paysForRounds = true;
-      salvo.damageMultiplier = fleetBuffMultiplier(unit.id, AdmiralBuff::Damage);
+      salvo.damageMultiplier = unitDamageMultiplier(unit.id);
       salvo.rangeMultiplier = fleetBuffMultiplier(unit.id, AdmiralBuff::Range);
       fireSalvo(klass->armament, unit.mounts, plan, salvo);
     }
   }
 
-  // Every bot hull shoots at whatever it can reach, pirates included: a pirate never moves, but
-  // it is a sentry, not a pacifist, so a ship inside its gun range is fired on. Their gunners
-  // prefer the ship the hull is hunting, so an enemy keeps its fire on one quarry instead of
-  // flickering between two hulls, and they open up as soon as a mount bears - not when the
-  // enemy is alongside. They do not spend the player's money: their magazines are the bot's own.
+  // Every bot hull shoots at whatever it can reach. Their gunners prefer the ship the hull is
+  // hunting, so an enemy keeps its fire on one quarry instead of flickering between two hulls,
+  // and they open up as soon as a mount bears - not when the enemy is alongside. They do not
+  // spend the player's money: their magazines are the bot's own.
   for (BotBoat& boat : botBoats_) {
     if (boat.sunk()) continue;
 
@@ -2501,7 +2831,9 @@ void GameState::updatePortDefenses(double dtSeconds) {
     NavalUnit* target = nullptr;
     double bestKm = reach + 1.0;
     for (NavalUnit& unit : navalUnits_) {
-      if (unit.sunk()) continue;
+      // A hull still fresh from the yard is not engaged: the player is given a moment to sail
+      // it out before the harbour opens fire.
+      if (unit.sunk() || unit.launchGrace > 0.0f) continue;
       const double km = haversineKm(port->position, unit.position);
       if (km <= reach && km < bestKm) {
         bestKm = km;
@@ -2609,6 +2941,7 @@ void GameState::resolveImpact(const Projectile& shot) {
   if (shot.targetPortId != 0) {
     const Port* harbour = catalog_ != nullptr ? catalog_->portById(shot.targetPortId) : nullptr;
     event.entityId = shot.targetPortId;
+    event.entityIsPort = true;
     if (harbour == nullptr || portOwned(harbour->id) || portDefence(harbour->id) <= 0.0) {
       event.kind = CombatEvent::Kind::Impact;
       event.onWater = true;
@@ -2697,8 +3030,7 @@ void GameState::resolveImpact(const Projectile& shot) {
       return;
     }
 
-    const float defense =
-        target->defense * fleetBuffMultiplier(target->id, AdmiralBuff::Defense);
+    const float defense = target->defense * unitDefenseMultiplier(target->id);
     target->health = std::max(
         0.0f, target->health - damageAfterDefense(shot.damage * kDamageScale, defense));
     // Remember who is shooting: a defensive ship returns fire at this boat for a few seconds.
@@ -2819,11 +3151,57 @@ bool GameState::upgradePort(int portId, std::string& error) {
     return false;
   }
 
-  const Port* port = catalog_->portById(portId);
+  Port* port = catalog_->portByIdM(portId);
 
   money_ -= cost;
   PortUpgrade& upgrade = portUpgrades_[portId];
   upgrade.level = std::min(portLevel(portId) + 1, MAX_PORT_LEVEL);
+
+  // A level is also a refit: the harbour's battery and hull are strengthened, and one more
+  // berth and gun mount open up.
+  if (port != nullptr) {
+    port->maxFisher += 1;
+    port->attack *= 1.15;
+    port->def *= 1.15;
+    port->health *= 1.15;
+    port->totalAvailableSlotArmement += 1;
+  }
+  return true;
+}
+
+double GameState::fishermanHireCost(int portId) const {
+  if (catalog_ == nullptr) return -1.0;
+  const Port* port = catalog_->portById(portId);
+  if (port == nullptr) return -1.0;
+  return 300.0 * static_cast<double>(port->activeFisher + 1);
+}
+
+bool GameState::hireFisherman(int portId, std::string& error) {
+  if (catalog_ == nullptr) {
+    error = "No game data loaded.";
+    return false;
+  }
+  Port* port = catalog_->portByIdM(portId);
+  if (port == nullptr || !portOwned(portId)) {
+    error = "You do not own that port.";
+    return false;
+  }
+  if (port->activeFisher >= port->maxFisher) {
+    error = "Every berth is already crewed.";
+    return false;
+  }
+  if (!isTechAcquired("fishing")) {
+    error = "Fishing crews need the fishing technology.";
+    return false;
+  }
+  const double cost = fishermanHireCost(portId);
+  if (money_ < cost) {
+    error = "Not enough money!";
+    return false;
+  }
+
+  money_ -= cost;
+  port->activeFisher += 1;
   return true;
 }
 
@@ -2982,7 +3360,17 @@ void GameState::update(double nowMs) {
     report << "Research: +" << outcome.points << " points.\n\n";
   }
 
-  money_ += totalReward;
+  // Home-region preference: every harbour held inside the player's own theatre earns a small
+  // premium on the freight that reaches it, and the economy minister sets the rate on top.
+  const double tradeMultiplier = regionTradeMultiplier();
+  const double preferenceBonus = totalReward * (tradeMultiplier - 1.0);
+  if (preferenceBonus > 0.005) {
+    const int percent = static_cast<int>(std::lround((tradeMultiplier - 1.0) * 100.0));
+    report << "Home-region preference (" << percent << "%): +" << moneyText(preferenceBonus)
+           << ".\n\n";
+  }
+
+  money_ += totalReward + preferenceBonus;
   researchPoints_ += totalPoints;
 
   voyages_.erase(std::remove_if(voyages_.begin(), voyages_.end(),
@@ -3036,6 +3424,29 @@ std::string GameState::saveToJson() const {
   root["version"] = 1;
   root["money"] = money_;
   root["researchPoints"] = researchPoints_;
+
+  // The commission and the cabinet are state: a reload must put the player back in the same
+  // theatre, with the same ministers, not hand them a freshly drawn government.
+  nlohmann::json commission;
+  commission["region"] = static_cast<int>(playerRegion_);
+  commission["country"] = playerCountryIso2_;
+  root["commission"] = std::move(commission);
+
+  nlohmann::json cabinet = nlohmann::json::array();
+  for (const GovernmentMember& member : government_.members()) {
+    nlohmann::json entry;
+    entry["id"] = member.id;
+    entry["name"] = member.name;
+    entry["surname"] = member.surname;
+    entry["country"] = member.countryIso2;
+    entry["office"] = static_cast<int>(member.office);
+    entry["competence"] = member.competence;
+    entry["salary"] = member.salary;
+    entry["cost"] = member.appointmentCost;
+    entry["traits"] = member.traits;
+    cabinet.push_back(std::move(entry));
+  }
+  root["cabinet"] = std::move(cabinet);
   nlohmann::json research = nlohmann::json::object();
   for (const Technology& technology : technologies()) {
     research[technology.id] = techLevel(research_, technology.id);
@@ -3147,17 +3558,20 @@ std::string GameState::saveToJson() const {
   }
   root["fleets"] = std::move(fleets);
 
-  // The rival powers: their economy and their research are state, not a script, so a save
-  // carries their harbours, their purses and their trees.
+  // The rival powers: their economy, their war effort and their research are state, not a
+  // script, so a save carries their harbours, their purses, their clocks and their trees.
   nlohmann::json powers = nlohmann::json::array();
   for (const AIPlayer& power : factions_) {
     nlohmann::json entry;
     entry["name"] = power.name;
+    entry["region"] = static_cast<int>(power.region);
+    entry["country"] = power.countryIso2;
     entry["money"] = power.money;
     entry["ports"] = power.portIds;
     entry["researchPoints"] = power.researchPoints;
     entry["tradeTimer"] = power.tradeTimer;
     entry["buildTimer"] = power.buildTimer;
+    entry["attackTimer"] = power.attackTimer;
     entry["researchTimer"] = power.researchTimer;
     nlohmann::json levels = nlohmann::json::object();
     for (const Technology& technology : technologies()) {
@@ -3193,7 +3607,6 @@ std::string GameState::saveToJson() const {
     entry["id"] = boat.id;
     entry["name"] = boat.name;
     entry["owner"] = boat.owner;
-    entry["pirate"] = boat.pirate;
     entry["classId"] = boat.classId;
     entry["homePort"] = boat.homePortId;
     entry["kind"] = static_cast<int>(boat.kind);
@@ -3201,15 +3614,16 @@ std::string GameState::saveToJson() const {
     entry["defense"] = boat.defense;
     entry["health"] = boat.health;
     // Bot hulls steam after the player's ships, so where they are is part of the saved state: an
-    // enemy that was hunting must not snap back to its berth on load, and a pirate must reload
-    // on the station it holds rather than wherever its band was seeded from.
+    // enemy that was hunting must not snap back to its berth on load, and one that was out on a
+    // sortie must resume the raid rather than forget it.
     entry["lat"] = boat.position.lat;
     entry["lng"] = boat.position.lng;
-    entry["stationLat"] = boat.station.lat;
-    entry["stationLng"] = boat.station.lng;
     entry["heading"] = boat.headingDeg;
     entry["targetUnit"] = boat.targetUnitId;
     entry["retaliating"] = boat.retaliating;
+    entry["raiding"] = boat.raiding;
+    entry["raidLat"] = boat.raidTarget.lat;
+    entry["raidLng"] = boat.raidTarget.lng;
     nlohmann::json mounts = nlohmann::json::array();
     for (const MountState& mount : boat.mounts) mounts.push_back(mount.ammo);
     entry["mounts"] = std::move(mounts);
@@ -3233,6 +3647,44 @@ bool GameState::loadFromJson(const std::string& text, std::string& error, double
 
   money_ = root.value("money", kBaseMoney);
   researchPoints_ = root.value("researchPoints", 0);
+
+  // Restore the theatre first, so the cabinet below is read against the right commission.
+  if (root.contains("commission")) {
+    const auto& commission = root["commission"];
+    const int region =
+        std::max(0, std::min(kRegionCount - 1, commission.value("region", 0)));
+    playerRegion_ = static_cast<Region>(region);
+    const std::string iso2 = commission.value("country", std::string("FR"));
+    playerCountryIso2_ = iso2.empty() ? "FR" : iso2;
+    if (catalog_ != nullptr) {
+      government_ = formGovernment(playerRegion_, playerCountryIso2_, *catalog_,
+                                   static_cast<unsigned>(rng_()));
+    }
+  }
+
+  if (root.contains("cabinet") && root["cabinet"].is_array()) {
+    for (const auto& entry : root["cabinet"]) {
+      GovernmentMember member;
+      member.id = entry.value("id", 0);
+      member.name = entry.value("name", std::string());
+      member.surname = entry.value("surname", std::string());
+      member.countryIso2 = entry.value("country", playerCountryIso2_);
+      member.nationality = catalog_ != nullptr ? catalog_->countryNameFor(member.countryIso2)
+                                               : std::string();
+      member.region = regionForCountryIso2(member.countryIso2);
+      member.office = static_cast<Office>(
+          std::max(0, std::min(kOfficeCount - 1, entry.value("office", 0))));
+      member.competence = std::max(0, std::min(100, entry.value("competence", 50)));
+      member.salary = entry.value("salary", 100);
+      member.appointmentCost = entry.value("cost", 900);
+      if (entry.contains("traits") && entry["traits"].is_object()) {
+        for (auto it = entry["traits"].begin(); it != entry["traits"].end(); ++it) {
+          member.traits[it.key()] = it.value().get<int>();
+        }
+      }
+      government_.setMember(std::move(member));
+    }
+  }
 
   if (root.contains("research")) {
     const auto& levels = root["research"];
@@ -3412,6 +3864,11 @@ bool GameState::loadFromJson(const std::string& text, std::string& error, double
     for (const auto& entry : root["factions"]) {
       AIPlayer power;
       power.name = entry.value("name", std::string());
+      power.region = static_cast<Region>(
+          std::max(0, std::min(kRegionCount - 1, entry.value("region", 0))));
+      power.countryIso2 = entry.value("country", std::string());
+      power.countryName =
+          catalog_ != nullptr ? catalog_->countryNameFor(power.countryIso2) : std::string();
       power.money = entry.value("money", kBaseMoney);
       if (entry.contains("ports")) {
         for (const auto& id : entry["ports"]) {
@@ -3423,6 +3880,7 @@ bool GameState::loadFromJson(const std::string& text, std::string& error, double
       power.researchPoints = entry.value("researchPoints", 0);
       power.tradeTimer = entry.value("tradeTimer", kFactionTradeIntervalSeconds);
       power.buildTimer = entry.value("buildTimer", kFactionBuildIntervalSeconds);
+      power.attackTimer = entry.value("attackTimer", aiStyleFor(kAILevel).attackIntervalSeconds);
       power.researchTimer = entry.value("researchTimer", kFactionResearchIntervalSeconds);
       if (entry.contains("research")) {
         for (auto it = entry["research"].begin(); it != entry["research"].end(); ++it) {
@@ -3469,18 +3927,18 @@ bool GameState::loadFromJson(const std::string& text, std::string& error, double
       boat.id = entry.value("id", 0);
       boat.name = entry.value("name", std::string());
       boat.owner = entry.value("owner", std::string());
-      boat.pirate = entry.value("pirate", false);
       boat.classId = entry.value("classId", 0);
       boat.homePortId = entry.value("homePort", 0);
       boat.kind = static_cast<NavalModelKind>(entry.value("kind", 0));
       boat.position = {entry.value("lat", 0.0), entry.value("lng", 0.0)};
-      // A save written before stations existed has none, so a hull with no station recorded
-      // keeps the post it was reloaded on rather than snapping to the origin.
-      boat.station = {entry.value("stationLat", boat.position.lat),
-                      entry.value("stationLng", boat.position.lng)};
       boat.headingDeg = entry.value("heading", 0.0);
       boat.targetUnitId = entry.value("targetUnit", 0);
       boat.retaliating = entry.value("retaliating", false);
+      boat.raiding = entry.value("raiding", false);
+      // A save written before sorties existed has none, so a hull with no raid point recorded
+      // keeps the water it was reloaded on as its objective.
+      boat.raidTarget = {entry.value("raidLat", boat.position.lat),
+                         entry.value("raidLng", boat.position.lng)};
       fitBotArmament(boat);
       boat.health = std::min(entry.value("health", boat.maxHealth), boat.maxHealth);
       if (entry.contains("mounts")) {

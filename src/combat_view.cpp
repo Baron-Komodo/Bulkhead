@@ -4,6 +4,8 @@
 #include <cmath>
 #include <iterator>
 
+#include "data.h"  // resolveDataFile
+
 namespace sea {
 namespace {
 
@@ -11,6 +13,9 @@ namespace {
 /// the newest effects are simply dropped rather than allowed to grow without bound during a
 /// heavy exchange.
 constexpr size_t kMaxParticles = 3500;
+/// A ceiling on live sprite blasts, for the same reason: a heavy bombardment stops adding new
+/// ones rather than growing without bound.
+constexpr size_t kMaxBlasts = 256;
 
 // --- Palette ---------------------------------------------------------------
 const Color kFlashCore{255, 240, 200, 255};
@@ -36,6 +41,11 @@ float categoryScale(FireCategory category) {
   return 1.0f;
 }
 
+/// How much a sprite blast grows with its weapon. The particle scale is deliberately damped:
+/// even a machine gun should show a readable hit, and a heavy round swells the sheet by about
+/// half again rather than the three times the particle maths would give.
+float blastScale(float particleScale) { return 0.85f + 0.30f * particleScale; }
+
 /// The screen-space direction a heading points in. Headings are degrees clockwise from north,
 /// and north is -y on the map, so 0 is up and 90 is to the right.
 Vector2 screenDir(float headingDeg) {
@@ -59,11 +69,31 @@ Color mixColor(Color from, Color to, float t) {
 
 }  // namespace
 
+void CombatView::load() {
+  const char* files[] = {"asset/explosions/ship_impact.png",
+                         "asset/explosions/ship_destroyed.png",
+                         "asset/explosions/port_impact.png"};
+  for (int i = 0; i < 3; ++i) {
+    sheets_[i] = LoadTexture(resolveDataFile(files[i]).c_str());
+    // The pack is pixel art: a point filter keeps its hard edges instead of smearing them.
+    if (sheets_[i].id != 0) SetTextureFilter(sheets_[i], TEXTURE_FILTER_POINT);
+  }
+}
+
 void CombatView::reset() {
   particles_.clear();
+  blasts_.clear();
   wrecks_.clear();
   smokeTimers_.clear();
   trailTimers_.clear();
+}
+
+int CombatView::sheetFrames(BlastSheet sheet) {
+  return sheet == BlastSheet::PortHit ? 10 : 8;
+}
+
+const Texture2D& CombatView::sheetTexture(BlastSheet sheet) const {
+  return sheets_[static_cast<int>(sheet)];
 }
 
 float CombatView::random(float low, float high) {
@@ -110,6 +140,11 @@ void CombatView::update(float deltaSeconds, const std::vector<CombatEvent>& even
     wrecks_.erase(std::remove_if(wrecks_.begin(), wrecks_.end(),
                                  [](const Wreck& wreck) { return wreck.age >= wreck.life; }),
                   wrecks_.end());
+
+    for (Blast& blast : blasts_) blast.age += dt;
+    blasts_.erase(std::remove_if(blasts_.begin(), blasts_.end(),
+                                 [](const Blast& blast) { return blast.age >= blast.life; }),
+                  blasts_.end());
   }
 
   // This frame's fight, replayed as effects.
@@ -120,9 +155,19 @@ void CombatView::update(float deltaSeconds, const std::vector<CombatEvent>& even
                    event.mountIndex);
         break;
 
-      case CombatEvent::Kind::Impact:
-        emitImpact(event.at, event.category, event.delivery, event.onWater);
+      case CombatEvent::Kind::Impact: {
+        // A round that lands on a hull or a harbour burns as a sprite blast from the explosion
+        // pack; one that falls short only throws water, which the particle splash already
+        // does well. If a sheet is missing the procedural fireball covers it.
+        const BlastSheet sheet =
+            event.entityIsPort ? BlastSheet::PortHit : BlastSheet::ShipHit;
+        if (!event.onWater && sheetTexture(sheet).id != 0) {
+          emitBlast(event.at, sheet, categoryScale(event.category), event.delivery);
+        } else {
+          emitImpact(event.at, event.category, event.delivery, event.onWater);
+        }
         break;
+      }
 
       case CombatEvent::Kind::Kill: {
         // A hull going down: keep it on the surface for a few seconds and take it under, and
@@ -135,7 +180,12 @@ void CombatView::update(float deltaSeconds, const std::vector<CombatEvent>& even
         wreck.life = 7.0f;
         wrecks_.push_back(wreck);
 
-        emitImpact(event.at, event.category, event.delivery, /*onWater=*/false);
+        if (sheetTexture(BlastSheet::ShipLost).id != 0) {
+          emitBlast(event.at, BlastSheet::ShipLost, categoryScale(event.category),
+                    event.delivery);
+        } else {
+          emitImpact(event.at, event.category, event.delivery, /*onWater=*/false);
+        }
         const float scale = categoryScale(event.category) * 1.6f;
         for (int i = 0; i < 10; ++i) {
           Particle debris;
@@ -428,6 +478,63 @@ void CombatView::emitImpact(const LatLng& at, FireCategory category, Delivery de
   }
 }
 
+void CombatView::emitBlast(const LatLng& at, BlastSheet sheet, float scale, Delivery delivery) {
+  // A guided weapon's warhead reads heavier than a shell, so the blast grows with it the same
+  // way the particle effect already does.
+  const float deliveryScale = delivery == Delivery::Torpedo
+                                  ? 1.2f
+                                  : (delivery == Delivery::Rocket || delivery == Delivery::Missile
+                                         ? 1.12f
+                                         : 1.0f);
+  const float base = sheet == BlastSheet::ShipHit   ? 42.0f
+                     : sheet == BlastSheet::ShipLost ? 76.0f
+                                                     : 92.0f;
+
+  if (blasts_.size() < kMaxBlasts) {
+    Blast blast;
+    blast.anchor = at;
+    blast.sheet = sheet;
+    blast.age = 0.0f;
+    blast.life = sheet == BlastSheet::ShipHit   ? 0.5f
+                 : sheet == BlastSheet::ShipLost ? 0.85f
+                                                 : 1.1f;
+    blast.width = base * blastScale(scale) * deliveryScale;
+    // Flipping the strip left to right gives repeated hits of the same kind a little variety.
+    blast.flipped = random(0.0f, 1.0f) < 0.5f;
+    blasts_.push_back(blast);
+  }
+
+  // A shock ring and a handful of sparks under the sprite: the sheet is the fireball, these
+  // are the punch that makes it land.
+  Particle shock;
+  shock.anchor = at;
+  shock.life = 0.18f + 0.12f * scale;
+  shock.size = 4.0f + 3.0f * scale;
+  shock.growth = 90.0f + 60.0f * scale;
+  shock.from = kShockStart;
+  shock.to = kShockEnd;
+  shock.form = Form::Shock;
+  shock.additively = true;
+  add(shock);
+
+  const int sparks = 3 + static_cast<int>(3.0f * scale);
+  for (int i = 0; i < sparks; ++i) {
+    Particle spark;
+    spark.anchor = at;
+    const float angle = random(0.0f, 2.0f * PI);
+    const float speed = random(60.0f, 200.0f) * scale;
+    spark.velocity = Vector2{std::cos(angle) * speed, std::sin(angle) * speed};
+    spark.drag = 0.14f;
+    spark.life = random(0.12f, 0.3f);
+    spark.size = random(1.0f, 2.4f);
+    spark.from = kFlashCore;
+    spark.to = kSparkTail;
+    spark.form = Form::Flash;
+    spark.additively = true;
+    add(spark);
+  }
+}
+
 void CombatView::emitProjectileTrail(const Projectile& shot, float deltaSeconds) {
   // Pace the emission per round. One particle every frame would turn a rocket into a solid
   // tube of smoke at 144 Hz and a sparse dotted line at 30 Hz; the timer makes the trail look
@@ -608,6 +715,36 @@ void CombatView::draw(const MapView& map, const NavalView& naval, Rectangle view
                           screen.y + std::sin(angle - 2.4f) * size};
       DrawTriangle(nose, right, left, tint);
     }
+  }
+
+  // --- Sprite blasts --------------------------------------------------------
+  // The explosion pack's sheets, played once per hit. Drawn over the hulls but under the
+  // rounds and particles, so a tracer still crosses the fireball it came out of.
+  for (const Blast& blast : blasts_) {
+    const Texture2D& sheet = sheetTexture(blast.sheet);
+    if (sheet.id == 0) continue;
+    const Vector2 screen = map.project(blast.anchor);
+    if (!onScreen(screen)) continue;
+
+    const int frames = sheetFrames(blast.sheet);
+    const float frameWidth = static_cast<float>(sheet.width) / static_cast<float>(frames);
+    const float t = std::clamp(blast.age / blast.life, 0.0f, 1.0f);
+    const int frame = std::min(frames - 1, static_cast<int>(t * static_cast<float>(frames)));
+    const Rectangle src{frameWidth * static_cast<float>(frame), 0.0f, frameWidth,
+                        static_cast<float>(sheet.height)};
+    // A flipped sheet is the same frame with a negative source width, which DrawTexturePro
+    // accepts and mirrors about the destination's origin.
+    const Rectangle source = blast.flipped
+                                 ? Rectangle{src.x + src.width, src.y, -src.width, src.height}
+                                 : src;
+    const float width = blast.width;
+    const float height = width * static_cast<float>(sheet.height) / frameWidth;
+    const Rectangle dest{screen.x, screen.y, width, height};
+    // The sheets fade their own last frames; this only softens the very end so a blast never
+    // pops out mid-plume.
+    const float fade = t > 0.8f ? (1.0f - t) / 0.2f : 1.0f;
+    DrawTexturePro(sheet, source, dest, Vector2{width * 0.5f, height * 0.5f}, 0.0f,
+                   Fade(WHITE, std::clamp(fade, 0.0f, 1.0f)));
   }
 
   // --- Rounds in flight -----------------------------------------------------

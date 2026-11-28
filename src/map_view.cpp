@@ -6,15 +6,19 @@
 
 #include "json.hpp"
 #include "rlgl.h"
+#include "ui/ui_skin.h"
 
 namespace sea {
 namespace {
 
-constexpr Color kOcean = {8, 30, 44, 255};
-constexpr Color kLand = {206, 197, 168, 255};
-constexpr Color kCoast = {18, 63, 82, 160};
-constexpr float kMinScale = 0.9f;
-constexpr float kMaxScale = 90.0f;
+constexpr Color kOcean = ui::pal::Ocean;
+constexpr Color kLand = ui::pal::Paper;
+constexpr Color kCoast = ui::pal::CoastInk;
+constexpr Color kShelf1 = ui::pal::Shelf1;
+constexpr Color kShelf2 = ui::pal::Shelf2;
+constexpr Color kShelf3 = ui::pal::Shelf3;
+constexpr float kMinScale = 0.70f;
+constexpr float kMaxScale = 360.0f;
 
 double wrapDelta(double degrees) {
   double value = std::fmod(degrees + 540.0, 360.0);
@@ -234,9 +238,10 @@ void MapView::pan(Vector2 delta) {
   center_.lat = std::max(-82.0, std::min(82.0, center_.lat));
 }
 
+
 void MapView::zoomAt(Vector2 screenPoint, float wheel) {
   const LatLng before = unproject(screenPoint);
-  const float next = std::max(kMinScale, std::min(kMaxScale, scale_ * std::pow(1.15f, wheel)));
+  const float next = std::max(kMinScale, std::min(kMaxScale, scale_ * std::pow(1.18f, wheel)));
   if (next == scale_) return;
   scale_ = next;
 
@@ -252,6 +257,33 @@ void MapView::centerOn(const LatLng& point, float minScale) {
   center_ = point;
   if (scale_ < minScale) scale_ = minScale;
 }
+
+LatLng MapView::radarUnproject(Vector2 point, Rectangle scope) const {
+  const double nx = std::clamp(static_cast<double>((point.x - scope.x) / scope.width), 0.0, 1.0);
+  const double ny = std::clamp(static_cast<double>((point.y - scope.y) / scope.height), 0.0, 1.0);
+  const double longitude = -180.0 + nx * 360.0;
+  const double latitude = std::clamp(85.0 - ny * 170.0, -85.0, 85.0);
+  const double longitudeDelta = wrapDelta(longitude - center_.lng);
+  return {latitude, wrapDelta(center_.lng + longitudeDelta)};
+}
+
+Vector2 MapView::radarProject(const LatLng& point, Rectangle scope) const {
+  return {scope.x + static_cast<float>((wrapDelta(point.lng) + 180.0) / 360.0) * scope.width,
+          scope.y + static_cast<float>((85.0 - point.lat) / 170.0) * scope.height};
+}
+
+Rectangle MapView::radarViewport(Rectangle scope) const {
+  const float width = std::min(scope.width, viewport_.width / scale_ / 360.0f * scope.width);
+  const float height = std::min(scope.height, viewport_.height / scale_ / 170.0f * scope.height);
+  const Vector2 center = radarProject(center_, scope);
+  float left = center.x - width * 0.5f;
+  if (left < scope.x) left += scope.width;
+  if (left >= scope.x + scope.width) left -= scope.width;
+  const float y = std::clamp(center.y - height * 0.5f, scope.y, scope.y + scope.height - height);
+  return {left, y, width, height};
+}
+
+void MapView::setScale(float scale) { scale_ = std::clamp(scale, kMinScale, kMaxScale); }
 
 void MapView::resetView(float scale) {
   center_ = {20.0, 0.0};
@@ -348,7 +380,22 @@ void MapView::drawRings(const std::vector<std::vector<Vector2>>& rings) const {
 }
 
 void MapView::drawWorld() const {
+  BeginScissorMode(static_cast<int>(viewport_.x), static_cast<int>(viewport_.y),
+                   static_cast<int>(viewport_.width), static_cast<int>(viewport_.height));
   DrawRectangleRec(viewport_, kOcean);
+
+  // Bathymetric shelves sit under the land fill. The exposed outer halves give coastlines a
+  // useful chart edge without a glow or texture wash, and preserve the flat, legible map style.
+  rlSetLineWidth(16.0f);
+  rlColor4ub(kShelf1.r, kShelf1.g, kShelf1.b, kShelf1.a);
+  drawRings(coastRings_);
+  rlSetLineWidth(10.0f);
+  rlColor4ub(kShelf2.r, kShelf2.g, kShelf2.b, kShelf2.a);
+  drawRings(coastRings_);
+  rlSetLineWidth(5.0f);
+  rlColor4ub(kShelf3.r, kShelf3.g, kShelf3.b, kShelf3.a);
+  drawRings(coastRings_);
+  rlSetLineWidth(1.0f);
 
   rlColor4ub(kLand.r, kLand.g, kLand.b, kLand.a);
   drawTriangles(landTriangles_);
@@ -356,9 +403,36 @@ void MapView::drawWorld() const {
   rlColor4ub(kOcean.r, kOcean.g, kOcean.b, kOcean.a);
   drawTriangles(lakeTriangles_);
 
+  // The major graticule is intentionally faint and measured in geographic coordinates; it
+  // anchors the plotting-room map without turning the ocean into a sci-fi grid.
+  const double step = scale_ < 2.0f ? 60.0 : (scale_ < 5.0f ? 30.0 : 15.0);
+  const double minLng = center_.lng - viewport_.width / (2.0 * scale_);
+  const double maxLng = center_.lng + viewport_.width / (2.0 * scale_);
+  const double minLat = std::max(-80.0, center_.lat - viewport_.height / (2.0 * scale_));
+  const double maxLat = std::min(80.0, center_.lat + viewport_.height / (2.0 * scale_));
+  for (double lng = std::floor(minLng / step) * step; lng <= maxLng; lng += step) {
+    const Vector2 top = rawProject(lng, maxLat);
+    const Vector2 bottom = rawProject(lng, minLat);
+    DrawLineEx(top, bottom, lng == 0.0 ? 1.0f : 0.7f, Fade(ui::pal::Ink, 0.10f));
+  }
+  for (double lat = std::floor(minLat / step) * step; lat <= maxLat; lat += step) {
+    const Vector2 left = rawProject(minLng, lat);
+    const Vector2 right = rawProject(maxLng, lat);
+    DrawLineEx(left, right, lat == 0.0 ? 1.0f : 0.7f, Fade(ui::pal::Ink, 0.10f));
+  }
+
   rlColor4ub(kCoast.r, kCoast.g, kCoast.b, kCoast.a);
   drawRings(coastRings_);
   drawRings(lakeRings_);
+  rlSetLineWidth(1.0f);
+
+  // Fine paper-coloured land edge separates the pale chart from the shelf at close scale.
+  if (scale_ >= 5.0f) {
+    rlSetLineWidth(1.0f);
+    rlColor4ub(ui::pal::PaperHi.r, ui::pal::PaperHi.g, ui::pal::PaperHi.b, 110);
+    drawRings(coastRings_);
+  }
+  EndScissorMode();
 }
 
 void MapView::drawRoute(const std::vector<LatLng>& points, Color color, float thickness,

@@ -27,7 +27,7 @@ const AdmiralSeed kRoster[] = {
      "Directed global U.S. special operations and orchestrated the 2011 Navy SEAL raid that "
      "eliminated Osama bin Laden.",
      500, 100},
-    {2, "Tony", "Radakin", "asset/admiral/TonyRadakin.jpg", "UK",
+    {2, "Tony", "Radakin", "asset/admiral/TonyRadakin.jpg", "United Kingdom",
      "increase damage against post and coastal structures",
      "Led the Royal Navy's transition to modern carrier strike operations and became the first "
      "naval officer in 20 years to command the entire British Armed Forces.",

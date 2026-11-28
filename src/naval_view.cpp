@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 #include "data.h"      // resolveDataFile
 #include "raymath.h"  // MatrixIdentity
@@ -37,6 +38,11 @@ struct Spec {
   // zero. These four all model the bow along +Z; the field is per-model so a replacement hull
   // exported on another axis can be corrected without touching the baking code.
   float bowYawDeg;
+  // The share of vertices trimmed from each end of each axis before the model is centred and
+  // scaled. A hull export can carry a detached part - the fishing boat's line and rod reach
+  // thousands of units off the bow - and its bounding box would otherwise shrink the boat to
+  // a few pixels. 0 keeps the whole model.
+  float fitTrim = 0.0f;
 };
 
 const Spec kSpecs[] = {
@@ -48,8 +54,42 @@ const Spec kSpecs[] = {
     {NavalModelKind::destroyer, "models/destroyer.glb", 500.0f},
     {NavalModelKind::frigate, "models/frigate.glb", 500.0f},
     {NavalModelKind::patrol, "models/patrol.glb", 500.0f},
+    // The low-poly fishing boat is modelled bow-along +X, and its rod trails far off the
+    // stern; the trimmed box frames the hull itself.
+    {NavalModelKind::fishing, "models/fishing_boat_low_poly_style.glb", 90.0f, 0.08f},
 
 };
+
+/// The box to centre and scale a model by. `trim` clips that share of the vertices off each
+/// end of each axis, which ignores a detached rigging part without deleting it: the part is
+/// still drawn, but it no longer decides how big the hull is.
+BoundingBox framingBox(const Model& model, float trim) {
+  if (trim <= 0.0f) return GetModelBoundingBox(model);
+
+  std::vector<float> axes[3];
+  for (int i = 0; i < model.meshCount; ++i) {
+    const Mesh& mesh = model.meshes[i];
+    if (mesh.vertices == nullptr) continue;
+    for (int v = 0; v < mesh.vertexCount; ++v) {
+      for (int axis = 0; axis < 3; ++axis) axes[axis].push_back(mesh.vertices[v * 3 + axis]);
+    }
+  }
+
+  BoundingBox box = GetModelBoundingBox(model);
+  if (axes[0].empty()) return box;
+
+  float* min = &box.min.x;
+  float* max = &box.max.x;
+  for (int axis = 0; axis < 3; ++axis) {
+    std::vector<float>& values = axes[axis];
+    std::sort(values.begin(), values.end());
+    const size_t cut = static_cast<size_t>(trim * static_cast<float>(values.size() - 1));
+    if (cut * 2 >= values.size()) continue;
+    min[axis] = values[cut];
+    max[axis] = values[values.size() - 1 - cut];
+  }
+  return box;
+}
 
 bool matrixIsIdentity(const Matrix& m) {
   const Matrix identity = MatrixIdentity();
@@ -133,14 +173,21 @@ void NavalView::load() {
     // Fold the model's own transform into the geometry first, so the bounding box below is
     // already in the same space the draw call's scale and rotation act on.
     bakeModelTransform(model);
-    const BoundingBox box = GetModelBoundingBox(model);
+    const BoundingBox box = framingBox(model, spec.fitTrim);
 
     const Vector3 center{(box.min.x + box.max.x) * 0.5f, (box.min.y + box.max.y) * 0.5f,
                          (box.min.z + box.max.z) * 0.5f};
     const float extent =
         std::max({box.max.x - box.min.x, box.max.z - box.min.z, 1e-4f});
     const float fit = kNormalLength / extent;
-    const Vector3 origin{-center.x * fit, -center.y * fit, -center.z * fit};
+
+    // Centre the hull in the model transform rather than in the draw call. The model transform
+    // is the one matrix applied *before* the draw rotation, so a hull whose bounding box sits
+    // off the origin turns about its own middle here. raylib applies the draw translation
+    // after the rotation, which is why passing the offset to DrawModelEx made the model orbit
+    // the well: it swung out to the side as it came about, and jumped on every frame hand-over.
+    model.transform = MatrixMultiply(MatrixTranslate(-center.x, -center.y, -center.z),
+                                     MatrixScale(fit, fit, fit));
 
     Camera3D camera{};
     camera.position = kCameraPosition;
@@ -163,7 +210,8 @@ void NavalView::load() {
       BeginTextureMode(target);
       ClearBackground(BLANK);
       BeginMode3D(camera);
-      DrawModelEx(model, origin, {0.0f, 1.0f, 0.0f}, yaw, {fit, fit, fit}, WHITE);
+      DrawModelEx(model, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, yaw, {1.0f, 1.0f, 1.0f},
+                  WHITE);
       EndMode3D();
       EndTextureMode();
 
@@ -220,19 +268,57 @@ void NavalView::drawHull(NavalModelKind kind, double headingDeg, Vector2 center,
 }
 
 void NavalView::drawPreview(NavalModelKind kind, Rectangle bounds, double spinDeg) const {
-  const RenderTexture2D* frame = frameFor(kind, spinDeg);
-  if (frame == nullptr || frame->texture.id == 0) return;
+  const Sheet& sheet = sheets_[static_cast<int>(kind)];
+  if (!sheet.loaded || sheet.frames.empty()) return;
 
-  const float side = std::min(bounds.width, bounds.height);
-  const float scale = side / static_cast<float>(frame->texture.width);
-  const float width = frame->texture.width * scale;
-  const float height = frame->texture.height * scale;
+  // The baked sheet holds 15-degree steps, so a plain lookup makes the model snap from frame
+  // to frame. The two frames either side of the asked-for heading are cross-faded and the
+  // remainder is carried as a small turn about the centre of the well, so the hull turns
+  // continuously and rotates about its own centre instead of its corner.
+  constexpr double kStep = 360.0 / kFrameCount;
+  double spin = std::fmod(spinDeg, 360.0);
+  if (spin < 0.0) spin += 360.0;
 
-  const Rectangle source{0.0f, 0.0f, static_cast<float>(frame->texture.width),
-                         -static_cast<float>(frame->texture.height)};
-  const Rectangle dest{bounds.x + (bounds.width - width) * 0.5f,
-                       bounds.y + (bounds.height - height) * 0.5f, width, height};
-  DrawTexturePro(frame->texture, source, dest, {0.0f, 0.0f}, 0.0f, WHITE);
+  const double exact = spin / kStep;
+  const double floorExact = std::floor(exact);
+  const int lowIndex = static_cast<int>(floorExact) % kFrameCount;
+  const int highIndex = (lowIndex + 1) % kFrameCount;
+  const float blend = static_cast<float>(exact - floorExact);
+  const double residual = (exact - floorExact) * kStep;
+
+  // The baked frame is mostly empty air around the hull, so the sprite is drawn larger than the
+  // well and clipped to it: the model then reads at showcase size without the transparent
+  // padding dictating how big it can be.
+  const float side = std::min(bounds.width, bounds.height) * 1.35f;
+  const Vector2 center{bounds.x + bounds.width * 0.5f, bounds.y + bounds.height * 0.5f};
+
+  auto drawFrame = [&](int index, float rotationDeg, Color tint) {
+    const RenderTexture2D& frame = sheet.frames[static_cast<size_t>(index)];
+    if (frame.texture.id == 0) return;
+    const float scale = side / static_cast<float>(frame.texture.width);
+    const float width = static_cast<float>(frame.texture.width) * scale;
+    const float height = static_cast<float>(frame.texture.height) * scale;
+    const Rectangle source{0.0f, 0.0f, static_cast<float>(frame.texture.width),
+                           -static_cast<float>(frame.texture.height)};
+    // DrawTexturePro treats `dest.x/y` as the rotation pivot and lays the quad out around
+    // `origin` from there, so the rect is anchored *on* the centre rather than offset by half
+    // its size. Subtracting the half-size here as well pushed the hull up and left of the well.
+    const Vector2 origin{width * 0.5f, height * 0.5f};
+    const Rectangle dest{center.x, center.y, width, height};
+    DrawTexturePro(frame.texture, source, dest, origin, rotationDeg, tint);
+  };
+
+  // Draw the upright ship frames with smooth cross-fade around yaw axis.
+  // We keep rotationDeg = 0.0f so the isometric water plane stays level and the hull
+  // does not wobble or tilt diagonally on screen.
+  BeginScissorMode(static_cast<int>(bounds.x), static_cast<int>(bounds.y),
+                   static_cast<int>(bounds.width), static_cast<int>(bounds.height));
+  drawFrame(lowIndex, 0.0f, WHITE);
+  if (blend > 0.02f) {
+    const Color tail{255, 255, 255, static_cast<unsigned char>(blend * 255.0f)};
+    drawFrame(highIndex, 0.0f, tail);
+  }
+  EndScissorMode();
 }
 
 }  // namespace sea

@@ -217,6 +217,15 @@ class Catalog {
   /// the code is unknown. Used to compare a port's nation with a naval class's origin.
   std::string countryNameFor(const std::string& iso2) const;
 
+  /// The ISO2 code for a country name ("Netherlands" -> "NL"), or an empty string when the
+  /// name is unknown. The naval catalogue records a class's origin by name, so this is how a
+  /// hull is placed in a region.
+  std::string iso2ForCountryName(const std::string& name) const;
+
+  /// Every country code the name table knows, by code. The region commission reads this to
+  /// list the nations of a theatre.
+  const std::unordered_map<std::string, std::string>& countryNames() const { return countryNames_; }
+
   /// Every good a country exports, biggest first. Empty when the country is unknown.
   std::vector<TradeGood> exportedGoods(const std::string& countryCode) const;
   std::vector<TradeGood> importedGoods(const std::string& countryCode) const;
@@ -233,6 +242,7 @@ class Catalog {
   std::unordered_map<int, size_t> vesselIndex_;
   std::unordered_map<int, size_t> navalIndex_;
   std::unordered_map<std::string, std::string> countryNames_;
+  std::unordered_map<std::string, std::string> countryIsoByName_;
   std::unordered_map<std::string, CountryTrade> trade_;
   std::vector<TradeGood> worldExports_;
 };

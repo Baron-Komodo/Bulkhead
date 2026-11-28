@@ -14,6 +14,7 @@
 #include "combat.h"
 #include "data.h"
 #include "geo.h"
+#include "governement.h"
 #include "management.h"
 #include "research.h"
 #include "sea_route.h"
@@ -25,7 +26,8 @@ constexpr double kBaseMoney = 5000.0;
 constexpr int kStarterVesselId = 201;
 /// The one harbour the player is handed at the start of a game, so the shipyard, the navigation
 /// panel and the treasury have somewhere to work from before anything is taken by force.
-/// Fixed for now: Nantes, France (World Port Index row 853).
+/// Fixed for now: Nantes, France (World Port Index row 853). The id is the catalogue's
+/// `id_port`, which no longer matches the World Port Index row after the port data was pruned.
 constexpr int kStarterPortId = 853;
 /// A harbour's defence pool, in hit points, as a multiple of its scraped `health` rating. Those
 /// scraped figures are comparison values (100 to 990), far below a warship's hull points, so
@@ -93,6 +95,19 @@ struct FleetEntry {
   double etaMs = 0.0;
 };
 
+/// How the world's held harbours divide between the theatres: the scoreboard a power is
+/// playing for. `ports` counts, for each region, the harbours held there by anyone - the
+/// player, a rival power, a taken prize. `total` is every held harbour on the chart.
+struct RegionStanding {
+  int ports[kRegionCount] = {};
+  int total = 0;
+  double share(Region region) const {
+    const int index = static_cast<int>(region);
+    if (index < 0 || index >= kRegionCount || total <= 0) return 0.0;
+    return static_cast<double>(ports[index]) / static_cast<double>(total);
+  }
+};
+
 /// What the player has bought on one owned port: its level (which sets how many module slots
 /// it has) and the module ids fitted into those slots.
 struct PortUpgrade {
@@ -102,7 +117,7 @@ struct PortUpgrade {
 
 /// Which pre-rendered hull sprite a naval class draws with. The map has one 3D-derived sprite
 /// sheet per kind, so a class only needs to name its kind.
-enum class NavalModelKind {  patrol, frigate, corvette, destroyer, aircraft_carrier, cruiser, submarine, other };
+enum class NavalModelKind {  patrol, frigate, corvette, destroyer, aircraft_carrier, cruiser, submarine, other, fishing };
 
 /// The sprite kind a scraped naval class uses, decided from its type string ("Submarine",
 /// "Destroyer", "Patrol vessel", ...).
@@ -159,6 +174,9 @@ struct NavalUnit {
   int posture = kPostureOffensive;
   int lastAttackerBoatId = 0;   // the boat that last hit us, for defensive return fire
   float underFireTimer = 0.0f;  // seconds left in which a defensive ship still returns fire
+  // Seconds left before an enemy harbour's battery may engage this hull. Set when the yard
+  // finishes it, so a newly launched ship is not sunk at the quay; transient, never saved.
+  float launchGrace = 0.0f;
   std::vector<MountState> mounts;
 
   // Repair order. A damaged hull alongside one of the player's ports is patched in steps: the
@@ -175,30 +193,25 @@ struct NavalUnit {
 
 /// How far an enemy hull notices one of the player's ships, from its own longest reach. It
 /// reacts to the traffic in its own stretch of water, not to a hull on the far side of the sea;
-/// getting shot at is the other trigger, and that one ignores this radius. A pirate never hunts,
-/// so this radius is an enemy power's alone.
+/// getting shot at is the other trigger, and that one ignores this radius. A sortie (see
+/// `BotBoat::raiding`) is what carries a hull beyond this radius, toward a target the power
+/// picked out itself.
 double botHuntRadiusKm(double reachKm);
 
-/// A warship afloat that the player does not command. The map carries two kinds of them, and
-/// they behave differently:
-/// - An enemy power's hull (`pirate == false`): the same kind of ship the player commands, but
-///   owned by another nation rather than the player. It is not part of the player's fleet, so
-///   it cannot be selected or ordered. It does fight on its own terms: when one of the player's
-///   ships comes into its own waters, or shoots at it, it hunts that ship, steams to the edge of
-///   its own weapon range and shoots from there. It is paid for out of that power's treasury
-///   and laid down at its own yard, so sinking one costs it money and a berth, not a respawn.
-/// - A pirate band's hull (`pirate == true`): a preset hull placed on an anchor. It has no
-///   yard, no purse and no fleet, and it never leaves its station: it does not chase, trade,
-///   build or take a harbour. It only fires at whatever comes inside its own gun range.
+/// A warship afloat that the player does not command: an enemy power's hull, the same kind of
+/// ship the player commands but owned by another nation. It is not part of the player's fleet,
+/// so it cannot be selected or ordered. It fights on its own terms: when one of the player's
+/// ships comes into its own waters, or shoots at it, it hunts that ship, steams to the edge of
+/// its own weapon range and shoots from there. Its power also sends it out on sorties against
+/// the player's harbours and fleets (see `raiding`). It is paid for out of that power's treasury
+/// and laid down at its own yard, so sinking one costs it money and a berth, not a respawn.
 struct BotBoat {
   int id = 0;
   std::string name;   // the hull's name
-  std::string owner;  // the pirate band or enemy power that owns it, shown on the map
-  bool pirate = false;  // a band's sentry on a station, not an enemy power's warship
-  int classId = 0;    // NavalVessel the hull was laid down from, 0 for a kind's own preset
-  int homePortId = 0; // the yard that built it and where it tops its magazines up, 0 for none
+  std::string owner;  // the enemy power that owns it, shown on the map
+  int classId = 0;    // NavalVessel the hull was laid down from
+  int homePortId = 0; // the yard that built it and where it tops its magazines up
   LatLng position;
-  LatLng station;     // the anchor a pirate holds; unused by an enemy power's hull
   double headingDeg = 0.0;                          // facing, degrees clockwise from north
   NavalModelKind kind = NavalModelKind::other;  // which baked hull sprite to draw
 
@@ -210,6 +223,13 @@ struct BotBoat {
   bool retaliating = false;         // hunting because it was shot at, not because it was close
   double repathTimer = 0.0;         // seconds until a fresh course may be plotted
   bool evading = false;             // backing off to reopen the range, not closing
+
+  // Sortie. A power's medium AI sends a couple of hulls out on its own clock to strike the
+  // player's nearest harbour or fleet, which is how a rival takes the war to the player instead
+  // of waiting to be found. A raiding hull steams to `raidTarget` until something of the
+  // player's comes inside its lookouts, then the ordinary hunt takes over.
+  bool raiding = false;
+  LatLng raidTarget;  // the point a sortie was sent to; unused while raiding is false
 
   float maxHealth = 0.0f;
   float health = 0.0f;
@@ -256,6 +276,7 @@ struct CombatEvent {
   NavalModelKind hullKind = NavalModelKind::other;  // hull sprite, so a wreck can be drawn
   double headingDeg = 0.0;
   bool onWater = false;  // the round fell short / hit the sea rather than a deck
+  bool entityIsPort = false;  // the round landed on a harbour's defences, not a hull
 
   // Kill events only: who sank whom, so the HUD can print a kill feed without having to
   // search the fleet after the fact. A player's hull is an ally; a bot boat is an enemy.
@@ -264,27 +285,6 @@ struct CombatEvent {
   bool attackerIsAlly = false;
   bool victimIsAlly = false;
 };
-
-/// One pirate hull's station: the name it flies, where it sits in the world and which way it
-/// faces. A pirate band is a fixed group of these, placed once when a game starts.
-struct Anchor {
-  const char* name;
-  LatLng position;
-  double heading;
-  NavalModelKind kind;
-};
-
-/// One pirate band: the name its hulls fly and the station each of them holds. Pirates are not
-/// players: they have no ports, no purse and no research, and they never build, trade or take
-/// anything. They are a fixed obstacle on a patch of water that shoots at what sails into their
-/// own gun range, and that is all they ever do. The list is fixed data, so a band that has been
-/// wiped out can be rebuilt from the same stations it began at.
-struct PirateBand {
-  std::string name;
-  std::vector<Anchor> anchors;
-};
-
-const std::vector<PirateBand>& pirateBands();
 
 // --- Enemy powers ------------------------------------------------------------
 // An opponent is a player, not a swarm: it owns ports, earns money from them, runs merchant
@@ -303,9 +303,28 @@ struct EnemyPower {
 
 const std::vector<EnemyPower>& enemyPowers();
 
+/// How hard the enemy powers push. The profile sets their production cadence, how often a
+/// sortie is launched and how many hulls sail with it. The game runs Medium: a rival lays a
+/// hull down every half minute and sends two of them out every minute and a half.
+enum class AILevel { easy, medium, hard };
+constexpr AILevel kAILevel = AILevel::medium;
+
+struct AIStyle {
+  double buildIntervalSeconds = 30.0;
+  double attackIntervalSeconds = 90.0;
+  int raidersPerWave = 2;
+  double raidReachKm = 12000.0;
+};
+
+/// The production and aggression figures for one AI level.
+AIStyle aiStyleFor(AILevel level);
+
 /// One AI opponent's economy and war effort.
 struct AIPlayer {
   std::string name;          // also the owner string its hulls carry on the map
+  Region region = Region::Europe;  // the theatre the power represents
+  std::string countryIso2;         // the nation it commissioned
+  std::string countryName;
   double money = 0.0;
   std::vector<int> portIds;  // ports it owns; the first is its home yard
   Research research;
@@ -317,6 +336,7 @@ struct AIPlayer {
   double tradeTimer = 0.0;
   double buildTimer = 0.0;
   double researchTimer = 0.0;
+  double attackTimer = 0.0;  // until the next sortie is sent at the player
 
   bool ownsPort(int portId) const {
     return std::find(portIds.begin(), portIds.end(), portId) != portIds.end();
@@ -345,12 +365,22 @@ class GameState {
 
   void attach(Catalog* catalog, SeaRouter* router);
 
-  /// Resets to a fresh game: base money and the starter boat.
+  /// Resets to a fresh game: base money and the starter boat. The default commission is
+  /// Europe / France, which keeps the scripted runs and the tests on one fixed world; a real
+  /// game starts through the region commission below.
   void newGame();
+
+  /// Starts a game for a commissioned theatre and flag nation. The player is handed the
+  /// largest harbour of that nation (Europe/France keeps the historical Nantes berth), a
+  /// cabinet is drawn from the region, and the rival powers are each given a different
+  /// theatre - no two powers ever claim the same region.
+  void newGame(Region region, const std::string& countryIso2 = std::string());
 
   // Queries -----------------------------------------------------------------
   double money() const { return money_; }
   void changeMoney(double val) { if (money_ + val <= 0){ money_ = 0;}else{ money_ += val;}}
+  void changeResearchPoint(double val) { if (researchPoints_ + val <= 0){ researchPoints_ = 0;}else{ researchPoints_ += val;}}
+
   const Research& researchLevels() const { return research_; }
   int researchPoints() const { return researchPoints_; }
   bool portOwned(int portId) const { return claimedPorts_.count(portId) > 0; }
@@ -391,6 +421,8 @@ class GameState {
   /// the port count and does not depend on the treasury. Rounded to two decimals.
   double passiveIncomePerSecond() const;
 
+  int passiveResearchPoint() const;
+
   std::vector<int> ownedPortIds() const;
   std::vector<int> ownedVesselIds() const;
   std::vector<FleetEntry> fleet() const;
@@ -418,15 +450,44 @@ class GameState {
   const NavalUnit* navalUnitById(int id) const;
   size_t navalUnitCount() const { return navalUnits_.size(); }
 
-  /// Every boat afloat that the player does not command: the enemy powers' warships and the
-  /// pirate bands' sentries, drawn on the map with their owner's name. They cannot be selected
-  /// or ordered, but they fight the player's ships at range - an enemy hull hunts, a pirate
-  /// holds its station. `BotBoat::pirate` says which.
+  /// Every boat afloat that the player does not command: the enemy powers' warships, drawn on
+  /// the map with their owner's name. They cannot be selected or ordered, but they hunt the
+  /// player's ships at range and are sent out on sorties against the player's harbours.
   const std::vector<BotBoat>& botBoats() const { return botBoats_; }
   const BotBoat* botBoatById(int id) const;
 
-  /// The enemy powers, in the order they were seeded. A pirate band is not one of them.
+  /// The enemy powers, in the order they were seeded.
   const std::vector<AIPlayer>& factions() const { return factions_; }
+
+  // The commission and the cabinet -------------------------------------------
+  Region playerRegion() const { return playerRegion_; }
+  const std::string& playerCountryIso2() const { return playerCountryIso2_; }
+  std::string playerCountryName() const;
+  const Government& government() const { return government_; }
+  /// The harbour the commission hands the player at the start of the game.
+  int starterPortId() const { return starterPortId_; }
+
+  /// The home-region assets the theatre bonus counts: the ports held inside the player's own
+  /// region, and the hulls built by yards of a nation in it.
+  int homeRegionPortCount() const;
+  int homeRegionHullCount() const;
+  std::vector<int> homeRegionPortIds() const;
+  std::vector<int> homeRegionUnitIds() const;
+
+  /// The multipliers the commission and cabinet earn. Trade applies to finished crossings,
+  /// damage and defence to the player's hulls; every home-region port adds to the trade rate,
+  /// every home-region hull to the two naval rates, and the cabinet's solidarity scales both.
+  double regionTradeMultiplier() const;
+  float unitDamageMultiplier(int unitId) const;
+  float unitDefenseMultiplier(int unitId) const;
+
+  /// How the held harbours divide between the theatres, the player's region included.
+  RegionStanding regionStanding() const;
+
+  /// Replacing a minister costs the seat's appointment fee. The successor is drawn from the
+  /// same region, so the cabinet never stops representing its theatre.
+  double ministerReplaceCost(Office office) const;
+  bool replaceMinister(Office office, std::string& error);
 
   /// The power that owns a port, or -1 for a port that is neutral or the player's own.
   int factionOwningPort(int portId) const;
@@ -558,8 +619,17 @@ class GameState {
   void setPosture(const std::vector<int>& unitIds, int posture);
 
   /// Spends the next upgrade price and raises the port's level by one, which adds a module
-  /// slot. Fails when the port is unowned, fully upgraded or unaffordable.
+  /// slot and a fisherman berth and refits the harbour's guns and hull. Fails when the port
+  /// is unowned, fully upgraded or unaffordable.
   bool upgradePort(int portId, std::string& error);
+
+  /// The price of engaging one more fisherman at the port: each crew costs more than the
+  /// last. Returns -1 for an unknown port.
+  double fishermanHireCost(int portId) const;
+
+  /// Engages one more fisherman at an owned port, charging the hire cost. Fails when the port
+  /// is unowned, every berth is crewed, the fishing technology is missing or money is short.
+  bool hireFisherman(int portId, std::string& error);
 
   /// Fits a module in a free slot of an owned port, charging `cost`. Fails when the port is
   /// unowned, out of slots, already has that module or the money is short.
@@ -600,15 +670,17 @@ class GameState {
 
   int calculatePower();
 
+  void debugShowMessage(std::string msg){messages_.push_back(msg);}
+
  private:
   double gameTime(double nowMs) const { return nowMs - clockOriginMs_; }
 
   /// Sails every moving unit along its course for `dtSeconds` of game time.
   void advanceNavalUnits(double dtSeconds);
 
-  /// Lets each enemy hull pick a ship to hunt and steam to its own firing range; an enemy
-  /// closes the distance itself instead of waiting to be run down, so an engagement opens at
-  /// range. A pirate hull is left where it is: holding its station is all it does.
+  /// Lets each enemy hull pick a ship to hunt and steam to its own firing range, or, when it
+  /// has been sent on a sortie, steam to the point its power picked out. An enemy closes the
+  /// distance itself instead of waiting to be run down, so an engagement opens at range.
   void advanceBotBoats(double dtSeconds);
 
   /// Runs one step of the fight: reloads every mount, lets both sides fire at what they can
@@ -624,9 +696,14 @@ class GameState {
   void ensurePortArmament(Port& port);
 
   /// Runs every enemy power's economy and war effort for one tick: income from its ports,
-  /// merchant crossings dispatched and settled, hulls laid down, technologies filed. A pirate
-  /// band has none of this to run.
+  /// merchant crossings dispatched and settled, hulls laid down, sorties launched and
+  /// technologies filed.
   void updateFactions(double dtSeconds);
+
+  /// Sends a sortie at the player: picks the nearest of the player's ships, or failing that
+  /// the nearest owned harbour, and points a wave of the power's idle hulls at it. Returns
+  /// false when the power has nothing to send or nowhere within reach to send it.
+  bool launchFactionOffensive(int factionIndex);
 
   /// Advances every enemy merchant crossing and pays the freighter home when it arrives.
   void advanceMerchantRuns(double now);
@@ -694,22 +771,33 @@ class GameState {
   /// raises the impact - and, when that was the last of its hit points, the kill.
   void resolveImpact(const Projectile& shot);
 
-  /// Seeds the enemy powers at the start of a game: each is given the real harbour nearest
-  /// its own waters, an opening hull there and a treasury.
+
+
+  /// Seeds the enemy powers at the start of a game: each claims a nation in a theatre the
+  /// player did not take, is given that nation's largest free harbour, an opening hull there
+  /// and a treasury.
   void seedFactions();
 
-  /// Places the pirate bands at the start of a game: one sentry on every anchor, armed from
-  /// its kind, owning nothing and belonging to no economy.
-  void seedPirates();
+  /// The largest harbour a nation holds, or 0. `excludePortId` skips the player's berth.
+  int bestPortInCountry(const std::string& countryIso2, int excludePortId = 0) const;
+  /// The harbour the commission grants the player: the best one of the flag nation, with the
+  /// default European commission keeping the fixed Nantes berth.
+  int starterPortForCommission(Region region, const std::string& countryIso2) const;
+  /// A nation of the theatre to fall back on when no flag nation is supplied.
+  std::string defaultCountryForRegion(Region region) const;
+  /// A nation of the theatre that still has a free harbour, for a rival's commission.
+  std::string pickRivalNation(Region region) const;
+  /// Whether a naval class was built by a yard inside the player's region.
+  bool hullFromHomeRegion(int classId) const;
 
   /// Fills a bot hull's armament, health and defense from the class it was laid down from, or
-  /// from its kind's own preset when it has no class - which is how a pirate sentry, which is
-  /// never laid down from a class, is armed.
+  /// from its kind's own preset when it has no class - which is how a hull written by an older
+  /// save, before every hull carried a class, is armed.
   void fitBotArmament(BotBoat& boat) const;
 
   /// Tops an enemy hull's magazines up while it lies at the yard that built it, the way the
   /// player's ships rearm at their home port: an enemy's navy must not run dry for good after
-  /// one fight. A pirate has no yard, so this leaves it alone.
+  /// one fight.
   void rearmBotBoat(BotBoat& boat, double dtSeconds);
 
 
@@ -739,6 +827,10 @@ class GameState {
   int nextFleetId_ = 1;
   std::vector<BotBoat> botBoats_;
   std::vector<AIPlayer> factions_;
+  Government government_;
+  Region playerRegion_ = Region::Europe;
+  std::string playerCountryIso2_ = "FR";
+  int starterPortId_ = kStarterPortId;
   std::vector<MerchantRun> merchantRuns_;
   int nextMerchantRunId_ = 1;
   std::vector<Projectile> projectiles_;
@@ -748,6 +840,8 @@ class GameState {
   int nextProjectileId_ = 1;
   std::unordered_set<std::string> delivered_;
   std::vector<std::string> messages_;
+
+  // Governement gov;
 
   double clockOriginMs_ = 0.0;
   double lastGameTimeMs_ = 0.0;

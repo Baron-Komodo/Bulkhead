@@ -142,8 +142,10 @@ Armament basicPortArmament();
 
 /// The battery a harbour mans for its own defence before it belongs to anybody: its scraped
 /// `attack` rating turned into gun mounts, so a neutral port fights for itself when a squadron
-/// comes to take it. Two mounts are returned - one either side of the mole - so the battery
-/// keeps talking while one of them changes its magazine.
+/// comes to take it. The rating sets how hard the rounds land, while the battery reaches as
+/// far as a claimed port's own battery, so both sides fight on equal terms. Two mounts are
+/// returned - one either side of the mole - so the battery keeps talking while one of them
+/// changes its magazine.
 std::vector<Armament> harbourBattery(int attack);
 
 /// The ordered indices of the mounts a firing order may use against a target.
