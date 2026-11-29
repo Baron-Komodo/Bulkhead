@@ -97,7 +97,6 @@ add_executable(sea_builder
   src/map_view.cpp
   src/ui.cpp
   src/fonts.cpp
-  src/ui_assets.cpp
   src/naval_view.cpp
   src/combat_view.cpp
 )

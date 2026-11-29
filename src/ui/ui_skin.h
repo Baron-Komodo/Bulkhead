@@ -1,96 +1,123 @@
 #pragma once
 
-// Bulkhead chrome: the drop-in look for the interface. A flat gunmetal shell, brass for
-// anything the player can touch, and bone chart paper for map labels. Every helper is inline
-// so a screen can use the language without the drawing code around it changing shape.
+// Bulkhead chrome: "Haze Gray". Painted steel, stencil ink and a quiet dark plot.
+//
+// There are no materials here any more. The shell used to be walnut plates, forged brass rails
+// and parchment notes, baked as tileable textures and repeated across every panel; that is
+// replaced by flat plates, 1px rules and a signal yellow reserved for what the player can act
+// on. Nothing in this file draws a gradient, a texture, a rivet or a glow.
+//
+// Every helper is inline, so a screen can use the language without the drawing code around it
+// changing shape.
 
 #include <algorithm>
 
 #include "raylib.h"
-#include "ui_assets.h"
 
 namespace sea::ui {
 
 namespace pal {
-// Plot Room chart materials. Keep these separate from the chrome: geography is printed paper
-// against layered water, while the panels remain gunmetal and brass.
-inline constexpr Color Ocean = {7, 25, 31, 255};
-inline constexpr Color Shelf1 = {11, 38, 48, 255};
-inline constexpr Color Shelf2 = {16, 51, 64, 255};
-inline constexpr Color Shelf3 = {22, 65, 79, 255};
-inline constexpr Color CoastInk = {27, 42, 40, 255};
-inline constexpr Color Paper = {212, 200, 168, 255};
-inline constexpr Color PaperHi = {239, 227, 196, 255};
-inline constexpr Color Hull = {20, 24, 27, 255};         // dark hull strip
-inline constexpr Color Plate = {58, 64, 68, 255};        // raised deck plate
-inline constexpr Color PlateHi = {94, 102, 106, 255};    // lit bevel
-inline constexpr Color PlateLo = {9, 11, 13, 255};       // shadow bevel
-inline constexpr Color Well = {16, 20, 23, 255};         // recessed well
-inline constexpr Color Walnut = {58, 41, 29, 255};       // admiralty desk, lit grain
-inline constexpr Color WalnutLo = {26, 18, 13, 255};     // desk shadow and planked header
-inline constexpr Color Iron = {38, 41, 44, 255};         // gunmetal furniture
-inline constexpr Color Parchment = {232, 213, 163, 255}; // aged chart paper
-inline constexpr Color Brass = {168, 122, 52, 255};      // brass spine
-inline constexpr Color BrassHi = {240, 192, 100, 255};   // lit brass
-inline constexpr Color Ink = {26, 22, 15, 255};          // chart-paper ink
-inline constexpr Color Text = {236, 233, 223, 255};      // warm bone
-inline constexpr Color TextDim = {172, 175, 166, 255};   // muted bone
-inline constexpr Color Steel = {142, 183, 201, 255};
-inline constexpr Color Corsair = {192, 90, 62, 255};     // vermilion rival ensign
-inline constexpr Color RivalOchre = {218, 148, 44, 255}; // distinct saffron ochre ensign, distinct from brass/warn
-inline constexpr Color RivalSage = {110, 139, 122, 255}; // third rival signal
-inline constexpr Color Player = {88, 162, 238, 255};     // player ownership
-inline constexpr Color Ready = {124, 200, 116, 255};    // healthy / ready state
-inline constexpr Color Reach = {79, 189, 144, 255};    // friendly range / radar phosphor
-inline constexpr Color Warn = {240, 176, 64, 255};      // warning / contested
-inline constexpr Color Alarm = {238, 88, 66, 255};      // invalid / danger only
-inline constexpr Color RadarBg = {8, 29, 31, 255};
-inline constexpr Color MenuSky = {8, 13, 17, 255};
-inline constexpr Color MenuWater = {14, 31, 38, 255};
-inline constexpr Color MenuHorizon = {41, 60, 66, 255};
-inline constexpr Color MenuWake = {28, 45, 50, 255};
-inline constexpr Color BlueprintBg = {20, 35, 40, 255};
-inline constexpr Color BlueprintGrid = {56, 83, 84, 92};
-inline constexpr Color BlueprintRule = {89, 139, 140, 180};
-inline constexpr Color BlueprintSheet = {34, 55, 59, 255};
-inline constexpr Color BlueprintAcquired = {36, 53, 42, 255};
-inline constexpr Color BlueprintReady = {65, 55, 37, 255};
+// Haze Gray. The token names are older than the palette: a token keeps its name so no call site
+// changes shape, but read them by role, not by the material they are named after.
+//   WalnutLo ......... panel body
+//   Walnut ........... raised plate, the lit edge of a panel
+//   Brass / BrassHi .. "you can or should act": selection, orders, hotkey caps. Not decoration.
+//   Parchment ........ secondary text on steel
+//   Paper ............ map land
+//   PaperHi .......... bone: neutral and unclaimed
+//   Ink .............. ink on yellow, and the dark casing under a contact
+//   Alarm ............ something is hurting or blocking you
+//   Player ........... yours
+//   TextDim .......... information, and nothing else
+
+// The chart. Water is the dark field; land sits a tone above it rather than below, so coastlines
+// read at theatre zoom without the sheet turning cream.
+inline constexpr Color Ocean = {15, 29, 37, 255};       // #0F1D25
+inline constexpr Color Shelf1 = {18, 34, 43, 255};
+inline constexpr Color Shelf2 = {21, 39, 48, 255};
+inline constexpr Color Shelf3 = {24, 44, 53, 255};
+inline constexpr Color CoastInk = {110, 122, 119, 255}; // #6E7A77, lighter than the land
+inline constexpr Color Paper = {42, 48, 51, 255};       // #2A3033 land
+inline constexpr Color PaperHi = {184, 189, 176, 255};  // #B8BDB0 bone
+
+// Steel.
+inline constexpr Color Hull = {18, 24, 28, 255};        // #12181C deck, list row base
+inline constexpr Color Plate = {42, 53, 59, 255};       // #2A353B raised plate
+inline constexpr Color PlateHi = {74, 86, 92, 255};     // lit bevel
+inline constexpr Color PlateLo = {9, 13, 16, 255};      // shadow bevel
+inline constexpr Color Well = {14, 20, 24, 255};        // #0E1418 recessed well
+inline constexpr Color Walnut = {42, 53, 59, 255};      // raised plate edge
+inline constexpr Color WalnutLo = {29, 38, 43, 255};    // #1D262B panel body
+inline constexpr Color Iron = {38, 41, 44, 255};        // gunmetal furniture
+
+// Type.
+inline constexpr Color Text = {230, 236, 235, 255};     // #E6ECEB foam
+inline constexpr Color TextDim = {214, 222, 222, 255};  // #D6DEDE secondary copy in near-white
+inline constexpr Color Parchment = {169, 182, 185, 255}; // #A9B6B9 haze
+
+// Signals. Yellow means act, vermilion means you are being hurt or blocked, blue means yours,
+// grey means information. Colour never carries allegiance on its own: shapes do.
+inline constexpr Color Brass = {245, 197, 24, 255};     // #F5C518 intent
+inline constexpr Color BrassHi = {255, 214, 74, 255};   // intent, lit
+inline constexpr Color Ink = {20, 17, 10, 255};         // #14110A ink on intent
+inline constexpr Color Player = {91, 170, 232, 255};    // #5BAAE8 yours
+inline constexpr Color Steel = {130, 156, 168, 255};    // route casing
+inline constexpr Color Corsair = {242, 88, 62, 255};    // #F2583E hostile
+inline constexpr Color RivalOchre = {232, 154, 46, 255}; // second rival
+inline constexpr Color RivalSage = {140, 160, 152, 255}; // third rival
+inline constexpr Color Ready = {106, 180, 124, 255};    // healthy / researched
+inline constexpr Color Reach = {96, 170, 150, 255};     // reach ring
+inline constexpr Color Warn = {232, 154, 46, 255};      // #E89A2E contested, amber
+inline constexpr Color Alarm = {242, 88, 62, 255};      // #F2583E invalid, danger
+
+// Instruments and shell surfaces.
+inline constexpr Color RadarBg = {13, 24, 30, 255};
+inline constexpr Color MenuSky = {9, 14, 18, 255};
+inline constexpr Color MenuWater = {15, 29, 37, 255};
+inline constexpr Color MenuHorizon = {42, 53, 59, 255};
+inline constexpr Color MenuWake = {28, 45, 52, 255};
+inline constexpr Color BlueprintBg = {16, 22, 28, 255};
+inline constexpr Color BlueprintGrid = {58, 74, 84, 92};
+inline constexpr Color BlueprintRule = {96, 124, 140, 180};
+inline constexpr Color BlueprintSheet = {28, 38, 46, 255};
+inline constexpr Color BlueprintAcquired = {34, 66, 52, 255};
+inline constexpr Color BlueprintReady = {86, 66, 32, 255};
 inline constexpr Color MenuShade = {4, 9, 12, 135};
-inline constexpr Color ResearchGrid = {34, 39, 45, 255};
-inline constexpr Color ResearchNode = {34, 45, 51, 255};  // unfunded technology plate
+inline constexpr Color ResearchGrid = {30, 38, 45, 255};
+inline constexpr Color ResearchNode = {29, 38, 43, 255};  // unfunded technology plate
 inline constexpr Color ResearchDone = {34, 70, 50, 255};
 inline constexpr Color ResearchReady = {86, 66, 32, 255};
 inline constexpr Color ModalShade = {0, 0, 0, 150};
 inline constexpr Color SoftShade = {0, 0, 0, 64};
 inline constexpr Color DebugPlate = {10, 14, 18, 190};
-inline constexpr Color RadarCoast = {126, 150, 126, 150};
+inline constexpr Color RadarCoast = {92, 108, 112, 255};
 inline constexpr Color RadarSweep = {96, 174, 126, 150};
-inline constexpr Color RadarPlayer = {98, 173, 216, 255};
-inline constexpr Color RadarRival = {210, 111, 78, 255};
-inline constexpr Color Shadow = {0, 0, 0, 110};
-inline constexpr Color InactiveLamp = {30, 34, 36, 255};
-inline constexpr Color SelectedRow = {76, 61, 39, 255};
-inline constexpr Color HoverRow = {49, 55, 57, 255};
+inline constexpr Color RadarPlayer = {120, 190, 239, 255};
+inline constexpr Color RadarRival = {255, 138, 116, 255};
+inline constexpr Color Shadow = {0, 0, 0, 140};
+inline constexpr Color InactiveLamp = {42, 53, 59, 255};
+inline constexpr Color SelectedRow = {38, 50, 58, 255};
+inline constexpr Color HoverRow = {34, 44, 50, 255};
 inline constexpr Color RivalSlate = {124, 143, 168, 255};
 inline constexpr Color DevSlate = {18, 20, 22, 255};
-inline constexpr Color SearchBg = {18, 22, 26, 255};
-inline constexpr Color SignalAmber = {228, 180, 92, 190}; // unified with BrassHi at 75% alpha
+inline constexpr Color SearchBg = {14, 20, 24, 255};
+inline constexpr Color SignalAmber = {245, 197, 24, 190};
 inline constexpr Color Wake = {160, 210, 230, 110};
-inline constexpr Color HullInk = {24, 20, 12, 255};
-inline constexpr Color CargoPaper = {244, 246, 248, 255};
+inline constexpr Color HullInk = {20, 17, 10, 255};
+inline constexpr Color CargoPaper = {230, 236, 235, 255};
 inline constexpr Color CargoBlue = {110, 156, 176, 255};
-inline constexpr Color SignalRed = {220, 70, 70, 120};
+inline constexpr Color SignalRed = {242, 88, 62, 120};
 inline constexpr Color SubmarineTint = {186, 206, 222, 255};
 inline constexpr Color VesselTint = {255, 255, 255, 255};
-inline constexpr Color WorldBg = {10, 14, 20, 255};
+inline constexpr Color WorldBg = {9, 14, 18, 255};
 inline constexpr Color FrameSilver = {205, 205, 205, 255};
-inline constexpr Color AttackTrace = {220, 70, 70, 120};
-inline constexpr Color AttackHover = {240, 120, 90, 220};
+inline constexpr Color AttackTrace = {242, 88, 62, 120};
+inline constexpr Color AttackHover = {255, 138, 116, 220};
 inline constexpr Color AdmOverlay = {220, 190, 130, 220};
 }  // namespace pal
 
 namespace font {
-// Standardised Admiralty type hierarchy
+// Standardised type hierarchy
 inline constexpr float Title = 24.0f;      // Main screen / modal primary title
 inline constexpr float Header = 20.0f;     // Panel headers & prominent captions
 inline constexpr float SubHeader = 16.0f;  // Section headings & prominent values
@@ -115,34 +142,22 @@ inline void chamferPoints(Rectangle r, float cut, Vector2 (&points)[8]) {
 
 }  // namespace detail
 
-/// A raised deck plate: a drop shadow, a walnut face and a hard 1px bevel, finished with the
-/// brass hairline that marks a fitted piece of furniture.
+/// A panel: a flat painted plate with one darker rule along the bottom and right and one
+/// lighter edge along the top and left. No shadow, no texture - the plate is the surface, and
+/// the contrast inside it belongs to the content.
 inline void plate(Rectangle r) {
-  DrawRectangleRec({r.x + 2.0f, r.y + 3.0f, r.width, r.height}, pal::Shadow);
   DrawRectangleRec(r, pal::WalnutLo);
-  drawTiled(materials().wood, r, Color{248, 234, 218, 255}, r.y * 0.35f);
-  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, pal::Walnut);
-  DrawLineEx({r.x, r.y}, {r.x, r.y + r.height - 1.0f}, 1.0f, pal::Walnut);
+  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, pal::Plate);
+  DrawLineEx({r.x, r.y}, {r.x, r.y + r.height - 1.0f}, 1.0f, pal::Plate);
   DrawLineEx({r.x, r.y + r.height - 1.0f}, {r.x + r.width - 1.0f, r.y + r.height - 1.0f},
              1.0f, pal::PlateLo);
   DrawLineEx({r.x + r.width - 1.0f, r.y}, {r.x + r.width - 1.0f, r.y + r.height - 1.0f},
              1.0f, pal::PlateLo);
-  DrawLineEx({r.x + 1.0f, r.y + 1.0f}, {r.x + r.width - 2.0f, r.y + 1.0f}, 1.0f,
-             Fade(pal::Brass, 0.45f));
 }
 
-/// A recessed well for list frames, readouts and text fields: the bevel is inverted.
+/// A recessed well for list frames, readouts and text fields: the plate rules invert.
 inline void well(Rectangle r) {
   DrawRectangleRec(r, pal::Well);
-  // A recess is read from its shading: the near walls throw a shadow into the well while the
-  // far edge catches a thin light, so a readout looks cut into the desk, not painted on it.
-  for (int i = 0; i < 3; ++i) {
-    const float d = static_cast<float>(i);
-    DrawLineEx({r.x + 1.0f, r.y + 1.0f + d}, {r.x + r.width - 2.0f, r.y + 1.0f + d}, 1.0f,
-               Fade(BLACK, 0.30f - d * 0.09f));
-    DrawLineEx({r.x + 1.0f + d, r.y + 1.0f}, {r.x + 1.0f + d, r.y + r.height - 2.0f}, 1.0f,
-               Fade(BLACK, 0.22f - d * 0.06f));
-  }
   DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, pal::PlateLo);
   DrawLineEx({r.x, r.y}, {r.x, r.y + r.height - 1.0f}, 1.0f, pal::PlateLo);
   DrawLineEx({r.x, r.y + r.height - 1.0f}, {r.x + r.width - 1.0f, r.y + r.height - 1.0f},
@@ -182,6 +197,9 @@ inline void segBar(Rectangle bar, float fraction, Color color, int segments) {
       const float filled = (clamped - start) * static_cast<float>(count);
       DrawRectangleRec({segment.x, segment.y, segment.width * filled, segment.height}, color);
     }
+    // Every cell wears a hard dark rim, so a health, damage or progress bar always reads as
+    // a row of bordered blocks rather than one smooth strip.
+    DrawRectangleLinesEx(segment, 1.0f, Color{17, 17, 17, 255});
   }
 }
 
@@ -210,8 +228,8 @@ inline void outlineChamfered(Rectangle r, float cut, Color color) {
   }
 }
 
-/// A restrained table row shared by catalogues and the command screens. Selection is a brass
-/// datum mark; hover only lifts the row by one plate tone, keeping the information dominant.
+/// A restrained table row shared by catalogues and the command screens. Selection is the
+/// intent yellow on the edge; hover only lifts the row by one plate tone.
 inline void listRow(Rectangle r, bool selected, bool hovered) {
   const Color face = selected ? pal::SelectedRow
                               : (hovered ? pal::HoverRow : pal::Hull);
@@ -245,60 +263,26 @@ inline void brackets(Rectangle r, Color color, float arm = 7.0f) {
   DrawLineEx({x1, y1}, {x1, y1 - a}, 1.6f, color);
 }
 
-/// A chart-paper label, for anything printed on the map itself.
-inline void paperPlate(Rectangle r) {
-  DrawRectangleRec({r.x + 2.0f, r.y + 2.0f, r.width, r.height}, pal::Shadow);
-  drawTiled(materials().parchment, r, WHITE, r.x * 0.5f);
-  DrawRectangleRec({r.x, r.y, r.width, 1.0f}, pal::Ink);
-  DrawRectangleLinesEx(r, 1.0f, pal::Ink);
+/// A note printed on the chart: a dark plate so a label never becomes the brightest thing on
+/// the map, with one lit rule along its top edge. Text on it is Text, not Ink.
+inline void notePlate(Rectangle r) {
+  DrawRectangleRec(r, Fade(pal::Hull, 0.90f));
+  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, Fade(pal::PlateHi, 0.55f));
+  DrawRectangleLinesEx(r, 1.0f, Fade(pal::PlateLo, 0.85f));
 }
 
-/// One cast brass rivet: a head, a shadow under it and a catchlight on the crown.
-inline void rivet(Vector2 at, float radius = 2.0f) {
-  const float r = std::max(1.0f, radius);
-  DrawCircleV({at.x + 0.7f, at.y + 0.8f}, r + 0.6f, Fade(BLACK, 0.35f));
-  DrawCircleV(at, r, pal::Brass);
-  DrawCircleV({at.x - r * 0.28f, at.y - r * 0.30f}, std::max(0.7f, r * 0.40f),
-              Fade(WHITE, 0.55f));
+/// The rule that separates the chart from the console: a single lit line, no rail, no rivets.
+inline void ruleRail(Rectangle r, bool = true, float = 0.0f) {
+  DrawRectangleRec(r, pal::Well);
+  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, pal::Plate);
 }
 
-/// A forged brass rail, riveted at a fixed pitch: the edge between the chart and the console.
-inline void brassRail(Rectangle r, bool rivets = true, float pitch = 34.0f) {
-  DrawRectangleRec(r, pal::Brass);
-  drawTiled(materials().brass, r, WHITE, r.x * 0.5f);
-  if (r.height >= 2.0f) {
-    DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, Fade(WHITE, 0.32f));
-    DrawLineEx({r.x, r.y + r.height - 1.0f}, {r.x + r.width - 1.0f, r.y + r.height - 1.0f},
-               1.0f, pal::PlateLo);
-  }
-  if (!rivets || r.height < 3.0f || pitch <= 0.0f) return;
-  const float radius = std::min(1.8f, r.height * 0.30f);
-  const float middle = r.y + r.height * 0.5f;
-  for (float x = r.x + pitch * 0.5f; x < r.x + r.width; x += pitch) {
-    rivet({x, middle}, radius);
-  }
-}
-
-/// A brass frame around a panel or an instrument: four forged bands with corner rivets.
-inline void brassFrame(Rectangle r, float thickness = 3.0f, bool rivets = true) {
+/// A flat frame around a panel or an instrument: one rule, lit on top and dark below.
+/// The trailing parameters are the old rivet switch and pitch, kept so call sites stay put.
+inline void plateFrame(Rectangle r, float thickness = 1.0f, bool = true) {
   const float t = std::clamp(thickness, 1.0f, std::min(r.width, r.height) * 0.25f);
-  const Texture2D& brass = materials().brass;
-  drawTiled(brass, {r.x, r.y, r.width, t}, WHITE, r.x * 0.5f);
-  drawTiled(brass, {r.x, r.y + r.height - t, r.width, t}, WHITE, r.x * 0.5f);
-  drawTiled(brass, {r.x, r.y + t, t, r.height - t * 2.0f}, WHITE, r.y * 0.5f);
-  drawTiled(brass, {r.x + r.width - t, r.y + t, t, r.height - t * 2.0f}, WHITE, r.y * 0.5f);
-  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, Fade(WHITE, 0.30f));
-  DrawLineEx({r.x, r.y + r.height - 1.0f}, {r.x + r.width - 1.0f, r.y + r.height - 1.0f},
-             1.0f, pal::PlateLo);
-  if (!rivets || t < 2.0f) return;
-  const float inset = t * 0.5f;
-  const float radius = std::min(2.0f, t * 0.55f);
-  for (const Vector2 corner : {Vector2{r.x + inset, r.y + inset},
-                               Vector2{r.x + r.width - inset, r.y + inset},
-                               Vector2{r.x + inset, r.y + r.height - inset},
-                               Vector2{r.x + r.width - inset, r.y + r.height - inset}}) {
-    rivet(corner, radius);
-  }
+  DrawRectangleLinesEx(r, t, pal::Plate);
+  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, pal::PlateHi);
 }
 
 /// The four combat statistics, each with its own authored stencil. One glyph family is used
@@ -350,8 +334,8 @@ inline void statGlyph(StatKind kind, Vector2 at, float size, Color color) {
   }
 }
 
-/// The alert grades for the toast stack, from the plot-room's common ink to the alarm
-/// vermilion, so a bombardment can never share a shape with a saved game.
+/// The alert grades for the toast stack, from plain information to the alarm vermilion, so a
+/// bombardment can never share a shape with a saved game.
 enum class Severity { Info = 0, Good = 1, Warn = 2, Alarm = 3 };
 
 inline Color severityColor(Severity severity) {
@@ -365,12 +349,12 @@ inline Color severityColor(Severity severity) {
     case Severity::Info:
       break;
   }
-  return pal::BrassHi;
+  // Information is grey. Only something the player can act on earns the intent yellow.
+  return pal::PlateHi;
 }
 
-/// Floating chrome for the HUD layers (tooltip, toast stack, kill feed): one soft shadow,
-/// one flat face, one hard edge. A half-step above the shell rather than a full panel, the
-/// plate it casts is whatever the caller fades in.
+/// Floating chrome for the HUD layers (tooltip, toast stack, kill feed): the one place a shadow
+/// is still used, because these float over the chart rather than sitting in the shell.
 inline void floatPlate(Rectangle r, Color edge = pal::PlateHi) {
   DrawRectangleRec({r.x + 3.0f, r.y + 4.0f, r.width, r.height}, pal::Shadow);
   DrawRectangleRec(r, pal::Plate);

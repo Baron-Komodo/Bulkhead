@@ -27,14 +27,27 @@ int envInt(const char* name, int fallback) {
 }  // namespace
 
 
-std::string random(){
-  std::srand(std::time(0));
+namespace {
+
+// The slogan appended to the window title. This used to be called `random()`, which collides
+// with libc's `int random(void)`; MinGW does not declare that function, so the clash only
+// showed up when the game was built with a compiler that does.
+std::string windowSlogan() {
+  std::srand(static_cast<unsigned>(std::time(nullptr)));
   std::vector<std::string> sentences = {"Now on MS DOS", "75 20 6E 65 72 64", "Admin is doing it sideways! ", "There is nothing we can do", "another 2000 hour of joy", "Duke fishron approved", "好久没见"};
-  return sentences.at(std::rand() % sentences.size());
+  return sentences.at(static_cast<size_t>(std::rand()) % sentences.size());
 }
 
+}  // namespace
+
 int main() {
-  SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
+  // The game opens full screen. The screenshot automation still needs a plain window at a
+  // known size (a fullscreen mode ignores the requested width and height), so it opts out.
+  const bool windowedForCapture = std::getenv("SEA_BUILDER_SCREENSHOT") != nullptr ||
+                                  std::getenv("SEA_BUILDER_WIDTH") != nullptr ||
+                                  std::getenv("SEA_BUILDER_HEIGHT") != nullptr;
+  SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT |
+                 (windowedForCapture ? 0 : FLAG_FULLSCREEN_MODE));
 
   // The window size can be overridden so the screenshot automation can run on a display
   // smaller than the default 1440x860 (a drawable smaller than the window would clip the
@@ -42,8 +55,8 @@ int main() {
   // SEA_BUILDER_RES holds the resolution matrix from the UI master prompt (1280x720,
   // 1920x1080, 2560x1440, ...). It sets both axes, unless WIDTH or HEIGHT was given
   // explicitly, which keeps the existing single-axis recipe working.
-  int windowWidth = envInt("SEA_BUILDER_WIDTH", 1440);
-  int windowHeight = envInt("SEA_BUILDER_HEIGHT", 860);
+  int windowWidth = envInt("SEA_BUILDER_WIDTH", 1920);
+  int windowHeight = envInt("SEA_BUILDER_HEIGHT", 1080);
   const char* resolution = std::getenv("SEA_BUILDER_RES");
   if (resolution != nullptr && std::getenv("SEA_BUILDER_WIDTH") == nullptr &&
       std::getenv("SEA_BUILDER_HEIGHT") == nullptr) {
@@ -56,7 +69,7 @@ int main() {
     }
   }
   InitWindow(windowWidth, windowHeight,
-             ("Ocean Builder - " + random()).c_str());
+             ("Ocean Builder - " + windowSlogan()).c_str());
   SetTargetFPS(60);
 
   sea::App app;
@@ -89,20 +102,20 @@ int main() {
   const Texture2D attackCursor = LoadTexture("data/cursor/attack.png");
   HideCursor();
 
-  // InitAudioDevice();              // Initialize audio device
-  //  Music music = LoadMusicStream("data/audio/Rule Britannia.mp3");
-  //  PlayMusicStream(music);
-  //  float volume = 0.8f;            // Default audio volume [0.0f..1.0f]
+  InitAudioDevice();              // Initialize audio device
+   Music music = LoadMusicStream("data/audio/Rule Britannia.mp3");
+   PlayMusicStream(music);
+   float volume = 0.8f;            // Default audio volume [0.0f..1.0f]
 
   SetExitKey(KEY_NULL);
-    //  SetMusicVolume(music, volume);
+     SetMusicVolume(music, volume);
 
 
   bool tutorial = true;
   app.launchTuto();
 
   while (!app.shouldClose()) {
-    // UpdateMusicStream(music);  // no stream until the audio device is initialised above
+    UpdateMusicStream(music);  // no stream until the audio device is initialised above
 
     // Elapsed time since the window opened, in milliseconds: the game clock every voyage
     // is measured against.
@@ -135,6 +148,7 @@ int main() {
         secondTimer -= 1.0;
         if (app.isPlaying()){
           app.game_.changeMoney(app.game_.passiveIncomePerSecond());
+
           app.game_.changeResearchPoint(app.game_.passiveResearchPoint());
         }
 

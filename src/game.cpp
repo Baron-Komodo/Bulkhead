@@ -132,6 +132,29 @@ double headingDelta(double fromDeg, double toDeg) {
   return delta;
 }
 
+/// The range a hull actually wants to fight at.
+///
+/// A named fire order holds the reach of the mounts that order allows. Auto is different: the
+/// gunnery officer fires the long-range battery first, but once those mounts are changing
+/// magazines the hull closes to the reach of the batteries that can still shoot, so a heavy
+/// missile boat does not sit at maximum range with its light and medium guns silent. A hull
+/// with every mount reloading holds the full reach rather than charging in unarmed.
+float engagementRangeForHull(const NavalVessel& klass, const NavalUnit& unit) {
+  const float full = engagementRangeKm(klass.armament, unit.fireOrder);
+  if (unit.fireOrder != kFireAuto) return full;
+  float ready = 0.0f;
+  float loaded = 0.0f;
+  for (size_t i = 0; i < klass.armament.size() && i < unit.mounts.size(); ++i) {
+    if (unit.mounts[i].ammo <= 0.0f) continue;
+    const float reach = weaponRangeKm(klass.armament[i]);
+    loaded = std::max(loaded, reach);
+    if (unit.mounts[i].reload <= 0.0f) ready = std::max(ready, reach);
+  }
+  if (ready > 0.0f) return ready;
+  if (loaded > 0.0f) return loaded;
+  return full;
+}
+
 /// The clearance a hull keeps when it is told to engage: it stops just inside its longest
 /// usable mount's reach instead of sailing into the target's hull.
 constexpr double kEngagementStandoff = 0.85;
@@ -142,7 +165,10 @@ constexpr double kBotEvadeFraction = 0.55;
 /// Spacing between neighbouring hulls when a fleet is given a destination. It is deliberately
 /// wider than any hull: the point of the block is that an arriving fleet reads as a squadron
 /// drawn up for battle, not a pile of overlapping sprites.
-constexpr double kFormationSpacingKm = 130.0;
+// Hulls are 24-34 screen pixels long, so a formation slot has to be wider than a hull at
+// working zoom or a squadron reads as one pile of overlapping sprites. 360 km is about two
+// hull lengths at the opening chart scale.
+constexpr double kFormationSpacingKm = 360.0;
 
 /// A point `km` from `origin` on the given compass bearing. Good for the short hops a hull
 /// uses to hold its station; long legs go through the sea router.
@@ -155,11 +181,55 @@ LatLng pointOnBearing(const LatLng& origin, double bearingDeg, double km) {
           wrapLongitude(origin.lng + std::sin(radians) * lngKm)};
 }
 
+/// Whether a point is sailable. A missing router means the chart cannot be checked, so the
+/// point is allowed rather than freezing every hull.
+bool pointIsWater(const SeaRouter* router, const LatLng& point) {
+  return router == nullptr || !router->ready() || !router->isLandAt(point.lat, point.lng);
+}
+
+/// The nearest open water to a point, searched outward in small rings. Used when an order or a
+/// sortie names a harbour coordinate that sits on the coast itself: a hull is steered to the
+/// water beside it instead of beaching on it.
+LatLng nearestWaterTo(const SeaRouter* router, const LatLng& point, double maxDegrees,
+                      bool& found) {
+  found = pointIsWater(router, point);
+  if (found) return point;
+  for (double radius = 0.08; radius <= maxDegrees; radius += 0.08) {
+    for (int step = 0; step < 24; ++step) {
+      const double angle = static_cast<double>(step) * (2.0 * 3.14159265358979323846 / 24.0);
+      const LatLng candidate{point.lat + std::sin(angle) * radius,
+                             wrapLongitude(point.lng + std::cos(angle) * radius * 1.4)};
+      if (pointIsWater(router, candidate)) {
+        found = true;
+        return candidate;
+      }
+    }
+  }
+  return point;
+}
+
+/// The open water a freshly built hull is laid down on. The fanned berth beside the quay is
+/// preferred; if that lands ashore, the nearest water to it is used, and only then the nearest
+/// water to the harbour itself. A new ship is never parked inland, even when the catalogue's
+/// harbour coordinate sits on the shore.
+LatLng waterBerth(const SeaRouter* router, const LatLng& preferred, const LatLng& quay) {
+  if (router == nullptr || !router->ready()) return preferred;
+  bool found = false;
+  const LatLng berth = nearestWaterTo(router, preferred, 2.5, found);
+  if (found) return berth;
+  const LatLng offshore = nearestWaterTo(router, quay, 3.0, found);
+  return found ? offshore : preferred;
+}
+
 /// Advances a hull along its waypoints for one step of its speed budget, turning it to face
 /// the way it actually moved. Shared by the player's ships and the bot hulls, so a directed
 /// boat and a hunting one sail by exactly the same rule.
+///
+/// The sea router works on half-degree cells, so a leg can still clip the corner of a coast.
+/// Every step is checked against the land mask, and a hull that would touch land stops short
+/// and drops the rest of its course instead of sailing inland.
 void advanceAlongPath(LatLng& position, std::vector<LatLng>& path, double budget,
-                      double& headingDeg) {
+                      double& headingDeg, const SeaRouter* router) {
   while (budget > 0.0 && !path.empty()) {
     const LatLng from = position;
     const LatLng next = path.front();
@@ -173,13 +243,23 @@ void advanceAlongPath(LatLng& position, std::vector<LatLng>& path, double budget
       path.erase(path.begin());
       continue;
     }
+    const LatLng candidate =
+        budget >= legKm
+            ? next
+            : LatLng{from.lat + (next.lat - from.lat) * (budget / legKm),
+                     from.lng + (next.lng - from.lng) * (budget / legKm)};
+    if (!pointIsWater(router, candidate)) {
+      // The coast is in the way: hold on the last open water and abandon the course rather
+      // than beach the hull on the next step.
+      path.clear();
+      break;
+    }
     if (budget >= legKm) {
       budget -= legKm;
       position = next;
       path.erase(path.begin());
     } else {
-      const double t = budget / legKm;
-      position = {from.lat + (next.lat - from.lat) * t, from.lng + (next.lng - from.lng) * t};
+      position = candidate;
       budget = 0.0;
     }
   }
@@ -634,6 +714,10 @@ int GameState::passiveResearchPoint() const {
     base = 5;
   }
 
+  for (const Oilrig& oilrig : oilirg_owned_) {
+    base += oilrig.passive_research_point;
+  }
+
   // Every second home-region harbour supports half a research point, scaled by the cabinet's
   // own research programme and by how well the government holds the theatre together.
   const double regional = 0.5 * static_cast<double>(homeRegionPortCount()) *
@@ -641,8 +725,14 @@ int GameState::passiveResearchPoint() const {
   return base + std::max(0, static_cast<int>(std::floor(regional)));
 }
 
+
+
 double GameState::passiveIncomePerSecond() const {
   int income = 0;
+
+  for (const Oilrig& oilrig : oilirg_owned_) {
+    income += oilrig.passive_money;
+  }
 
   for (int portID: ownedPortIds()){
     const Port* port = catalog_->portById(portID);
@@ -650,31 +740,35 @@ double GameState::passiveIncomePerSecond() const {
     income += 25 * port->activeFisher;
   }
 
+
   for (const NavalUnit& navalVessel : navalUnits()) {
     if(navalVessel.type == "Unmanned vessel" ||
       navalVessel.type == "Patrol vessel"){
-        // income -= 50 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
+        income -= 50 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
       }
       if(navalVessel.type == "Corvette"){
-        // income -= 75 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
+        income -= 75 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
       }
       if(navalVessel.type == "Frigate"){
-        // income -= 100 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
+        income -= 100 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
       }
       if(navalVessel.type == "Submarine"){
-        // income += 150 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
+        income += 150 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
       }
       if(navalVessel.type == "Destroyer"){
-        // income -= 190 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
+        income -= 190 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
       }
-      if(navalVessel.type == "Destroyer"){
-        // income -= 250 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
-      }
+      // if(navalVessel.type == "Destroyer"){
+      //   income -= 250 * (catalog_->navalVesselById(navalVessel.classId)->armament.size() * 1.5);
+      // }
   }
 
 
   const double raw = kPassiveIncomePerPortPerSecond * static_cast<double>(ownedPortCount())
   + income;
+
+  // The caller credits this figure: this method only reports, so a const read cannot
+  // change the treasury.
 
   return std::round(raw * 100.0) / 100.0;
 }
@@ -712,6 +806,7 @@ bool GameState::claimPort(int portId, std::string& error) {
 
   money_ -= cost;
   claimedPorts_.insert(portId);
+  telemetry_.portsCaptured++;
   // A power that held the harbour has lost it: its yard list drops the port, so its income and
   // its navy shrink the way the player's would if the same happened to them.
   for (AIPlayer& power : factions_) {
@@ -895,23 +990,33 @@ std::vector<FleetRecap> GameState::fleetRecaps() const {
 }
 
 std::vector<LatLng> GameState::navalCourse(const LatLng& from, const LatLng& to) const {
-  const std::vector<LatLng> straight{from, to};
-  if (router_ == nullptr || !router_->ready()) return straight;
+  if (router_ == nullptr || !router_->ready()) return {from, to};
 
-  // Sample the direct line: when every sample is open water the unit can steer straight for
-  // the target, which is what makes short hops across a bay feel immediate instead of routing
-  // them through the whole sea grid.
-  const double totalKm = haversineKm(from, to);
+  // A sortie is aimed at a harbour coordinate, and a harbour sits on the coast - often on
+  // land outright. Steer for the open water beside it instead of sailing the hull ashore.
+  bool hasWater = false;
+  const LatLng destination = nearestWaterTo(router_, to, 2.5, hasWater);
+  if (!hasWater) return {};
+
+  const std::vector<LatLng> straight{from, destination};
+
+  // Sample the whole line, endpoints included: when every sample is open water the unit can
+  // steer straight for the target, which is what makes short hops across a bay feel immediate
+  // instead of routing them through the whole sea grid.
+  const double totalKm = haversineKm(from, destination);
   const int steps = std::max(2, static_cast<int>(totalKm / 60.0) + 1);
-  for (int i = 1; i < steps; ++i) {
+  for (int i = 1; i <= steps; ++i) {
     const double t = static_cast<double>(i) / steps;
-    const LatLng point{from.lat + (to.lat - from.lat) * t, from.lng + (to.lng - from.lng) * t};
+    const LatLng point{from.lat + (destination.lat - from.lat) * t,
+                       from.lng + (destination.lng - from.lng) * t};
     if (router_->isLandAt(point.lat, point.lng)) {
       // Land in the way: fall back to the sea route around it, which is what carries a unit
       // out of the Mediterranean and around Africa to reach another ocean.
-      const RouteResult route = router_->route(from, to);
+      const RouteResult route = router_->route(from, destination);
       if (route.ok && route.points.size() >= 2) return route.points;
-      return straight;
+      // No open-water course was found. Returning an empty course is deliberate: a straight
+      // line here is exactly how a fleeing or raiding hull used to cut across a continent.
+      return {};
     }
   }
   return straight;
@@ -963,14 +1068,14 @@ bool GameState::buildNavalUnit(int classId, int portId, double cost, std::string
   unit.position = port->position;
 
   // Berth the new hull a short way off the quay, fanning each new ship out by the golden
-  // angle so a task force lays alongside instead of piling onto the port's one pixel. A berth
-  // that would land on the coast falls back to the port itself.
+  // angle so a task force lays alongside instead of piling onto the port's one pixel. The
+  // berth is snapped to open water, so a harbour coordinate on the coast never beaches it.
   if (router_ != nullptr && router_->ready()) {
     const double angle = static_cast<double>(unit.id) * 2.39996323;
     const double radius = 0.22 + 0.05 * static_cast<double>(unit.id % 3);
     const LatLng berth{port->position.lat + std::cos(angle) * radius,
                        port->position.lng + std::sin(angle) * radius * 1.4};
-    if (!router_->isLandAt(berth.lat, berth.lng)) unit.position = berth;
+    unit.position = waterBerth(router_, berth, port->position);
   }
 
   unit.maxHealth = std::max(60.0f, vessel->health);
@@ -981,6 +1086,7 @@ bool GameState::buildNavalUnit(int classId, int portId, double cost, std::string
   fitMounts(unit, *vessel);
 
   navalUnits_.push_back(std::move(unit));
+  telemetry_.shipsCommissioned++;
   return true;
 }
 
@@ -1898,14 +2004,14 @@ bool GameState::buildFactionShip(int factionIndex) {
   boat.headingDeg = 0.0;
 
   // Berth the new hull a little way off the quay, fanned out by the golden angle so a growing
-  // navy lays alongside instead of stacking on one pixel. A berth on the coast falls back to
-  // the port itself.
+  // navy lays alongside instead of stacking on one pixel. The berth is snapped to open water
+  // for the same reason the player's hulls are: no ship may start ashore.
   if (router_ != nullptr && router_->ready()) {
     const double angle = static_cast<double>(boat.id) * 2.39996323;
     const double radius = 0.25 + 0.05 * static_cast<double>(boat.id % 4);
     const LatLng berth{yard->position.lat + std::cos(angle) * radius,
                        yard->position.lng + std::sin(angle) * radius * 1.4};
-    if (!router_->isLandAt(berth.lat, berth.lng)) boat.position = berth;
+    boat.position = waterBerth(router_, berth, yard->position);
   }
 
   fitBotArmament(boat);
@@ -2124,6 +2230,12 @@ bool GameState::launchFactionOffensive(int factionIndex) {
   }
   if (!found) return false;
 
+  // The strike point is a harbour coordinate as often as a ship's, and a harbour sits on the
+  // coast. Steer the sortie at open water beside it so no raider ever runs itself aground.
+  bool targetIsWater = false;
+  const LatLng seaTarget = nearestWaterTo(router_, target, 2.5, targetIsWater);
+  if (!targetIsWater) return false;
+
   // The wave: the power's hulls that are not already hunting or raiding, nearest its yard
   // first. They are not ordered to a specific ship - a raiding hull steams to the raid point
   // and picks up whatever of the player's it finds on the way, which is what makes a sortie an
@@ -2142,7 +2254,16 @@ bool GameState::launchFactionOffensive(int factionIndex) {
   for (BotBoat* boat : candidates) {
     if (sent >= style.raidersPerWave) break;
     boat->raiding = true;
-    boat->raidTarget = target;
+    // Each raider gets its own approach point around the target, so a wave arrives as a
+    // spread formation instead of every hull steering to the same pixel and stacking there.
+    boat->raidTarget = seaTarget;
+    if (sent > 0) {
+      bool offsetIsWater = false;
+      const LatLng offset =
+          pointOnBearing(seaTarget, static_cast<double>(sent) * 137.50776, 260.0);
+      const LatLng approach = nearestWaterTo(router_, offset, 1.5, offsetIsWater);
+      if (offsetIsWater) boat->raidTarget = approach;
+    }
     boat->path.clear();
     boat->repathTimer = 0.0;
     ++sent;
@@ -2172,12 +2293,14 @@ void GameState::advanceNavalUnits(double dtSeconds) {
         const NavalVessel* klass = catalog_->navalVesselById(unit.classId);
         const float reach =
             klass != nullptr
-                ? engagementRangeKm(klass->armament, unit.fireOrder) *
+                ? engagementRangeForHull(*klass, unit) *
                       fleetBuffMultiplier(unit.id, AdmiralBuff::Range)
                 : 0.0f;
         const double km = haversineKm(unit.position, target->position);
         const bool chases = unit.targetExplicit || unit.posture == kPostureAggressive;
-        if (reach > 0.0f && km <= static_cast<double>(reach) * kEngagementStandoff) {
+        if (reach > 0.0f && km <= static_cast<double>(reach) *
+                                       (kEngagementStandoff *
+                                        (0.85 + 0.05 * static_cast<double>(unit.id % 4)))) {
           unit.path.clear();
         } else if (chases && unit.path.empty() && unit.repathTimer <= 0.0) {
           std::vector<LatLng> course = navalCourse(unit.position, target->position);
@@ -2207,7 +2330,9 @@ void GameState::advanceNavalUnits(double dtSeconds) {
                                       fleetBuffMultiplier(unit.id, AdmiralBuff::Range)
                                 : 0.0f;
         const double km = haversineKm(unit.position, harbour->position);
-        if (reach > 0.0f && km <= static_cast<double>(reach) * kEngagementStandoff) {
+        if (reach > 0.0f && km <= static_cast<double>(reach) *
+                                     (kEngagementStandoff *
+                                      (0.85 + 0.05 * static_cast<double>(unit.id % 4)))) {
           unit.path.clear();  // inside the firing range: hold station and bombard
         } else if (unit.path.empty() && unit.repathTimer <= 0.0) {
           // Still out of reach: steer for the open water beside the quay. A river port's own
@@ -2233,7 +2358,7 @@ void GameState::advanceNavalUnits(double dtSeconds) {
         static_cast<double>(fleetBuffMultiplier(unit.id, AdmiralBuff::Speed)) *
         dtSeconds;
     }
-    while (budget > 0.0 && !unit.path.empty()) {
+        while (budget > 0.0 && !unit.path.empty()) {
       const LatLng from = unit.position;
       const LatLng target = unit.path.front();
       const double legKm = haversineKm(from, target);
@@ -2243,14 +2368,22 @@ void GameState::advanceNavalUnits(double dtSeconds) {
         unit.path.erase(unit.path.begin());
         continue;
       }
+      const LatLng candidate =
+          budget >= legKm
+              ? target
+              : LatLng{from.lat + (target.lat - from.lat) * (budget / legKm),
+                       from.lng + (target.lng - from.lng) * (budget / legKm)};
+      // The same land rule the shared path walker uses: never put a hull ashore.
+      if (!pointIsWater(router_, candidate)) {
+        unit.path.clear();
+        break;
+      }
       if (budget >= legKm) {
         budget -= legKm;
         unit.position = target;
         unit.path.erase(unit.path.begin());
       } else {
-        const double t = budget / legKm;
-        unit.position = {from.lat + (target.lat - from.lat) * t,
-                         from.lng + (target.lng - from.lng) * t};
+        unit.position = candidate;
         budget = 0.0;
       }
 
@@ -2340,7 +2473,7 @@ void GameState::advanceBotBoats(double dtSeconds) {
             boat.repathTimer = kBotRepathSeconds;
           }
           advanceAlongPath(boat.position, boat.path, boat.speedKmPerSecond * dtSeconds,
-                           boat.headingDeg);
+                           boat.headingDeg, router_);
           continue;
         }
         boat.raiding = false;
@@ -2357,7 +2490,10 @@ void GameState::advanceBotBoats(double dtSeconds) {
     // it, hold once the guns bear, and back off if the enemy gets inside it. The fight happens
     // at range rather than ending in a collision, and a bot never lets itself be run down.
     const double distance = haversineKm(boat.position, target->position);
-    const double hold = reach * kEngagementStandoff;
+    // Every hull holds a slightly different range, so a pack hunting one ship forms a ring
+    // around it instead of all stopping on the same coordinate.
+    const double hold =
+        reach * (kEngagementStandoff + 0.06 * static_cast<double>(boat.id % 5));
 
     if (boat.repathTimer > 0.0) boat.repathTimer -= dtSeconds;
     if (reach > 0.0 && distance < reach * kBotEvadeFraction) boat.evading = true;
@@ -2365,14 +2501,32 @@ void GameState::advanceBotBoats(double dtSeconds) {
 
     if (boat.evading) {
       if (boat.path.empty() && boat.repathTimer <= 0.0) {
-        // Retire directly away from the quarry, to the far edge of the band.
+        // Retire directly away from the quarry, to the far edge of the band. The far edge
+        // can sit ashore in a narrow strait, so the retreat is pulled in toward the boat's
+        // own water until it clears the coast; a hull never beaches itself to flee.
         double away = 0.0;
         if (!mapHeadingDegrees(target->position, boat.position, away)) away = 0.0;
-        const LatLng retreat = pointOnBearing(target->position, away, hold);
+        LatLng retreat = pointOnBearing(target->position, away, hold);
+        if (router_ != nullptr && router_->ready() &&
+            router_->isLandAt(retreat.lat, retreat.lng)) {
+          bool foundWater = false;
+          for (double km = hold; km > hold * 0.2; km -= 15.0) {
+            const LatLng candidate = pointOnBearing(target->position, away, km);
+            if (!router_->isLandAt(candidate.lat, candidate.lng)) {
+              retreat = candidate;
+              foundWater = true;
+              break;
+            }
+          }
+          // Nowhere open behind us: hold station rather than steer onto the shore.
+          if (!foundWater) retreat = boat.position;
+        }
         std::vector<LatLng> course = navalCourse(boat.position, retreat);
         if (course.size() >= 2) {
           course.erase(course.begin());
           boat.path = std::move(course);
+        } else {
+          boat.path.clear();
         }
         boat.repathTimer = kBotRepathSeconds;
       }
@@ -2388,7 +2542,7 @@ void GameState::advanceBotBoats(double dtSeconds) {
     }
 
     advanceAlongPath(boat.position, boat.path, boat.speedKmPerSecond * dtSeconds,
-                     boat.headingDeg);
+                     boat.headingDeg, router_);
   }
 }
 
@@ -2455,6 +2609,7 @@ int GameState::fireSalvo(const std::vector<Armament>& armament, std::vector<Moun
 
     ++fired;
   }
+  telemetry_.roundsFired += fired;
   return fired;
 }
 
@@ -2985,6 +3140,7 @@ void GameState::resolveImpact(const Projectile& shot) {
     combatEvents_.push_back(event);
 
     if (target->sunk()) {
+      telemetry_.enemyShipsSunk++;
       CombatEvent kill;
       kill.kind = CombatEvent::Kind::Kill;
       kill.at = target->position;
@@ -3044,6 +3200,7 @@ void GameState::resolveImpact(const Projectile& shot) {
     combatEvents_.push_back(event);
 
     if (target->sunk()) {
+      telemetry_.shipsLost++;
       CombatEvent kill;
       kill.kind = CombatEvent::Kind::Kill;
       kill.at = target->position;
@@ -3311,6 +3468,17 @@ void GameState::update(double nowMs) {
   const double now = gameTime(nowMs);
   const double dtSeconds = (now - lastGameTimeMs_) / 1000.0;
   lastGameTimeMs_ = now;
+  gameElapsedSeconds_ += std::max(0.0, dtSeconds);
+
+  // Win and lose conditions:
+  if (gameElapsedSeconds_ > 8.0 && matchState_ == MatchState::InProgress) {
+    if (claimedPorts_.empty() && navalUnits_.empty()) {
+      matchState_ = MatchState::Defeat;
+    } else if (claimedPorts_.size() >= 30 || telemetry_.enemyShipsSunk >= 25 || money_ >= 1000000.0) {
+      matchState_ = MatchState::Victory;
+    }
+  }
+
   // The rival powers make their decisions before anything moves, so a hull laid down or a
   // crossing dispatched this tick takes part in it.
   updateFactions(dtSeconds);
@@ -3372,6 +3540,7 @@ void GameState::update(double nowMs) {
 
   money_ += totalReward + preferenceBonus;
   researchPoints_ += totalPoints;
+  telemetry_.freightRevenue += totalReward + preferenceBonus;
 
   voyages_.erase(std::remove_if(voyages_.begin(), voyages_.end(),
                                 [&](const ActiveVoyage& v) { return delivered_.count(v.id) > 0; }),
@@ -3948,6 +4117,27 @@ bool GameState::loadFromJson(const std::string& text, std::string& error, double
       }
       if (boat.id >= nextBoatId_) nextBoatId_ = boat.id + 1;
       botBoats_.push_back(std::move(boat));
+    }
+  }
+
+  // A save written before the berth fix can park a hull ashore. Pull every unit back onto open
+  // water when it reloads, so an old save never keeps a boat stuck on land.
+  if (router_ != nullptr && router_->ready()) {
+    auto refloat = [&](LatLng& position, std::vector<LatLng>& path) {
+      if (!router_->isLandAt(position.lat, position.lng)) return;
+      bool found = false;
+      const LatLng water = nearestWaterTo(router_, position, 3.0, found);
+      if (!found) return;
+      position = water;
+      path.clear();
+    };
+    for (NavalUnit& unit : navalUnits_) refloat(unit.position, unit.path);
+    for (BotBoat& boat : botBoats_) {
+      refloat(boat.position, boat.path);
+      if (!router_->isLandAt(boat.raidTarget.lat, boat.raidTarget.lng)) continue;
+      bool found = false;
+      const LatLng water = nearestWaterTo(router_, boat.raidTarget, 3.0, found);
+      if (found) boat.raidTarget = water;
     }
   }
 

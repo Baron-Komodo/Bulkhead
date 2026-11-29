@@ -45,7 +45,7 @@ const std::vector<Technology>& technologies() {
 
 
 
-              {"boat_armoring1", "Boat Armoring I",
+      {"boat_armoring1", "Boat Armoring I",
        "Give better defense and resistance to critikal attack for boat",
        {80, 180, 360}, {"steel"}},
       {"warehouses", "Warehouse Expansion",
@@ -57,6 +57,14 @@ const std::vector<Technology>& technologies() {
       {"dredging", "Deepwater Dredging",
        "Deeper channels let every port you own take hulls a class larger.",
        {80, 180, 360}},
+
+      {"auto_trade", "Automatic Trade",
+       "Unlock an option to let you make trade automatically from a port to another.",
+       {80, 180, 360}},
+
+      {"oilrig", "Oilrig",
+       "Oilrig allows you to perform research actions faster and earn money throught oil faster.",
+       {80, 180, 360}, {"labo", "cranes"}},
 
        //fleet organisation
        {"fleet_command", "Fleet Command",
@@ -350,6 +358,51 @@ std::string techEffectText(const std::string& id, int level) {
                       : std::to_string(2 + level) + " admirals may be kept on the payroll.";
   }
   return "";
+}
+
+namespace {
+
+// The technologies a system actually reads, and where. One table, so the claim "this node does
+// something" can be checked instead of repeated: the voyage economy (cranes, warehouses,
+// security, dredging), research income (labo..labo4), the fleet caps (fleet_command,
+// fleet_organization, admiral_corps), harbour fishing, the two module gates (jammer,
+// control_tower), the eight armament gates, and the five hull-class gates.
+const char* const kReadByCode[] = {
+    "cranes",         "warehouses",          "security",
+    "dredging",       "labo",                "labo2",
+    "labo3",          "labo4",               "fleet_command",
+    "fleet_organization", "admiral_corps",   "fishing",
+    "jammer",         "control_tower",       "ballistic",
+    "machine_guns",   "operated_autocannon", "advanced_torpedos",
+    "anti_ship_missile", "torpedo_tube",     "sadral_launchers",
+    "rocket",         "corvette",            "frigate",
+    "destroyer",      "cruiser",             "submarine"};
+
+}  // namespace
+
+bool technologyHasEffect(const std::string& id) {
+  // The technology table is fixed for the life of the process, so the answer is closed over
+  // once: a live node makes every prerequisite of it live too, because that prerequisite's
+  // effect is what it unlocks. One pass is not enough - the chains are several nodes long.
+  static const std::vector<std::string> live = [] {
+    std::vector<std::string> set;
+    for (const char* candidate : kReadByCode) set.emplace_back(candidate);
+    bool grew = true;
+    while (grew) {
+      grew = false;
+      for (const Technology& technology : technologies()) {
+        if (std::find(set.begin(), set.end(), technology.id) == set.end()) continue;
+        for (const std::string& parent : technology.parentTechRequired) {
+          if (std::find(set.begin(), set.end(), parent) != set.end()) continue;
+          set.push_back(parent);
+          grew = true;
+        }
+      }
+    }
+    return set;
+  }();
+
+  return std::find(live.begin(), live.end(), id) != live.end();
 }
 
 double voyageDurationMultiplier(const Research& research) {

@@ -17,8 +17,14 @@ constexpr Color kCoast = ui::pal::CoastInk;
 constexpr Color kShelf1 = ui::pal::Shelf1;
 constexpr Color kShelf2 = ui::pal::Shelf2;
 constexpr Color kShelf3 = ui::pal::Shelf3;
-constexpr float kMinScale = 0.70f;
-constexpr float kMaxScale = 360.0f;
+// The chart zooms out far enough to hold the whole world, so a player can see the far frontiers
+// (the United States included) from any theatre without hunting with the radar inset. The
+// actual floor is fitted to the viewport in minScale(), since a fixed scale would repeat the
+// globe on a wide window.
+constexpr float kMinScaleFloor = 1.6f;
+// A deep tactical zoom, but a bounded one: far enough in to read a harbour and a squadron at
+// close quarters, and no further, so the chart never turns into a featureless sheet of ocean.
+constexpr float kMaxScale = 48.0f;
 
 double wrapDelta(double degrees) {
   double value = std::fmod(degrees + 540.0, 360.0);
@@ -205,6 +211,12 @@ bool MapView::load(const std::string& countriesGeoJson, const std::string& lakes
 
 void MapView::setViewport(Rectangle viewport) { viewport_ = viewport; }
 
+float MapView::minScale() const {
+  // Exactly one world across the chart. On a narrow window that is the 1.6 px/degree floor;
+  // on a wide one it rises so the projection never wraps and shows the continents twice.
+  return std::max(kMinScaleFloor, std::max(1.0f, viewport_.width) / 360.0f);
+}
+
 Vector2 MapView::rawProject(double lng, double lat) const {
   const float cx = viewport_.x + viewport_.width * 0.5f;
   const float cy = viewport_.y + viewport_.height * 0.5f;
@@ -241,7 +253,11 @@ void MapView::pan(Vector2 delta) {
 
 void MapView::zoomAt(Vector2 screenPoint, float wheel) {
   const LatLng before = unproject(screenPoint);
-  const float next = std::max(kMinScale, std::min(kMaxScale, scale_ * std::pow(1.18f, wheel)));
+  // One wheel notch is one constant ratio, in both directions. A fixed ratio over the whole
+  // range is what makes a deep zoom usable: from the closest chart scale it still takes a
+  // handful of notches to fall back to the world view, instead of crawling a few percent a
+  // tick out of a maximum that used to sit at 1080 pixels per degree.
+  const float next = std::clamp(scale_ * std::pow(1.35f, wheel), minScale(), kMaxScale);
   if (next == scale_) return;
   scale_ = next;
 
@@ -256,6 +272,7 @@ void MapView::zoomAt(Vector2 screenPoint, float wheel) {
 void MapView::centerOn(const LatLng& point, float minScale) {
   center_ = point;
   if (scale_ < minScale) scale_ = minScale;
+  scale_ = std::clamp(scale_, this->minScale(), kMaxScale);
 }
 
 LatLng MapView::radarUnproject(Vector2 point, Rectangle scope) const {
@@ -283,11 +300,11 @@ Rectangle MapView::radarViewport(Rectangle scope) const {
   return {left, y, width, height};
 }
 
-void MapView::setScale(float scale) { scale_ = std::clamp(scale, kMinScale, kMaxScale); }
+void MapView::setScale(float scale) { scale_ = std::clamp(scale, minScale(), kMaxScale); }
 
 void MapView::resetView(float scale) {
   center_ = {20.0, 0.0};
-  scale_ = scale;
+  scale_ = std::clamp(scale, minScale(), kMaxScale);
 }
 
 const Port* MapView::portAtScreen(const std::vector<Port>& ports, Vector2 screen,
@@ -413,12 +430,12 @@ void MapView::drawWorld() const {
   for (double lng = std::floor(minLng / step) * step; lng <= maxLng; lng += step) {
     const Vector2 top = rawProject(lng, maxLat);
     const Vector2 bottom = rawProject(lng, minLat);
-    DrawLineEx(top, bottom, lng == 0.0 ? 1.0f : 0.7f, Fade(ui::pal::Ink, 0.10f));
+    DrawLineEx(top, bottom, lng == 0.0 ? 1.0f : 0.7f, Fade(ui::pal::Text, 0.07f));
   }
   for (double lat = std::floor(minLat / step) * step; lat <= maxLat; lat += step) {
     const Vector2 left = rawProject(minLng, lat);
     const Vector2 right = rawProject(maxLng, lat);
-    DrawLineEx(left, right, lat == 0.0 ? 1.0f : 0.7f, Fade(ui::pal::Ink, 0.10f));
+    DrawLineEx(left, right, lat == 0.0 ? 1.0f : 0.7f, Fade(ui::pal::Text, 0.07f));
   }
 
   rlColor4ub(kCoast.r, kCoast.g, kCoast.b, kCoast.a);
@@ -426,10 +443,10 @@ void MapView::drawWorld() const {
   drawRings(lakeRings_);
   rlSetLineWidth(1.0f);
 
-  // Fine paper-coloured land edge separates the pale chart from the shelf at close scale.
+  // A fine lit land edge separates the coast from the shelf at close scale.
   if (scale_ >= 5.0f) {
     rlSetLineWidth(1.0f);
-    rlColor4ub(ui::pal::PaperHi.r, ui::pal::PaperHi.g, ui::pal::PaperHi.b, 110);
+    rlColor4ub(ui::pal::Text.r, ui::pal::Text.g, ui::pal::Text.b, 90);
     drawRings(coastRings_);
   }
   EndScissorMode();

@@ -117,7 +117,7 @@ struct PortUpgrade {
 
 /// Which pre-rendered hull sprite a naval class draws with. The map has one 3D-derived sprite
 /// sheet per kind, so a class only needs to name its kind.
-enum class NavalModelKind {  patrol, frigate, corvette, destroyer, aircraft_carrier, cruiser, submarine, other, fishing };
+enum class NavalModelKind {  patrol, frigate, corvette, destroyer, aircraft_carrier, cruiser, submarine, other, fishing, merchant };
 
 /// The sprite kind a scraped naval class uses, decided from its type string ("Submarine",
 /// "Destroyer", "Patrol vessel", ...).
@@ -360,6 +360,22 @@ struct MerchantRun {
   std::vector<LatLng> route;
 };
 
+enum class MatchState {
+  InProgress = 0,
+  Victory = 1,
+  Defeat = 2
+};
+
+struct MatchTelemetry {
+  int portsCaptured = 0;
+  int portsLost = 0;
+  int shipsCommissioned = 0;
+  int shipsLost = 0;
+  int enemyShipsSunk = 0;
+  double freightRevenue = 0.0;
+  int roundsFired = 0;
+};
+
 class GameState {
  public:
 
@@ -375,6 +391,12 @@ class GameState {
   /// cabinet is drawn from the region, and the rival powers are each given a different
   /// theatre - no two powers ever claim the same region.
   void newGame(Region region, const std::string& countryIso2 = std::string());
+
+  MatchState matchState() const { return matchState_; }
+  void setMatchState(MatchState state) { matchState_ = state; }
+  double gameElapsedSeconds() const { return gameElapsedSeconds_; }
+  const MatchTelemetry& telemetry() const { return telemetry_; }
+  MatchTelemetry& telemetry() { return telemetry_; }
 
   // Queries -----------------------------------------------------------------
   double money() const { return money_; }
@@ -672,6 +694,29 @@ class GameState {
 
   void debugShowMessage(std::string msg){messages_.push_back(msg);}
 
+  struct Oilrig{
+    int id;
+    LatLng position;
+    int health = 100;
+    int defense = 100;
+    int passive_research_point = 3;
+    int passive_money = 30;
+    int level = 1;
+    int nex_update_cost = 5000;
+  };
+
+  void upgradeOilrig(Oilrig oilrig){
+    if(oilrig.level < 4){
+      oilrig.defense *= 1.10;
+      oilrig.health *= 1.10;
+      oilrig.level ++;
+      oilrig.passive_money *= 1.13;
+      oilrig.passive_money += 3;
+      oilrig.nex_update_cost *= 1.50;
+    }
+  }
+
+
  private:
   double gameTime(double nowMs) const { return nowMs - clockOriginMs_; }
 
@@ -760,6 +805,9 @@ class GameState {
     float rangeMultiplier = 1.0f;   // an admiral's fleet-wide reach bonus
   };
 
+
+
+
   /// Works down a firing plan and fires every mount that can shoot right now, in the plan's
   /// order. A mount that is reloading, dry, out of reach, or that the treasury cannot pay for
   /// is skipped and the next one is tried, so a heavy mount on reload never silences the guns
@@ -841,10 +889,14 @@ class GameState {
   std::unordered_set<std::string> delivered_;
   std::vector<std::string> messages_;
 
+  std::vector<Oilrig> oilirg_owned_;
   // Governement gov;
 
   double clockOriginMs_ = 0.0;
   double lastGameTimeMs_ = 0.0;
+  double gameElapsedSeconds_ = 0.0;
+  MatchState matchState_ = MatchState::InProgress;
+  MatchTelemetry telemetry_{};
   mutable std::mt19937 rng_{std::random_device{}()};
 };
 

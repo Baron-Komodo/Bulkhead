@@ -27,3 +27,5 @@ sprites from a fixed aerial camera, so a replacement of any size or unit scale j
 
 https://sofa499.itch.io/vanillaplus - for vessel model
 https://artpirates.itch.io/free-49-military-weapons-pack - for icons
+https://opengameart.org/content/16-button-clicks: for sound
+Sound Effect by <a href="https://pixabay.com/users/dragon-studio-38165424/?utm_source=link-attribution&utm_medium=referral&utm_campaign=music&utm_content=386156">DRAGON-STUDIO</a> from <a href="https://pixabay.com//?utm_source=link-attribution&utm_medium=referral&utm_campaign=music&utm_content=386156">Pixabay</a>

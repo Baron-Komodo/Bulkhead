@@ -12,7 +12,11 @@
 
 namespace sea {
 
-constexpr int kMaxTechLevel = 3;
+// A technology is unlocked once, not levelled: buying it takes it from 0 to 1 and that is the
+// end of the line. The cost table still carries three historical prices so old saves and the
+// data tables keep their shape, but only the first is ever charged.
+constexpr int kMaxTechLevel = 1;
+constexpr int kTechCostSteps = 3;
 
 /// A fresh game: every technology at level 0. The four original technologies live in their
 /// own fields; every later one is kept in `levels`, keyed by id.
@@ -42,7 +46,7 @@ struct Technology {
   std::string id;
   std::string name;
   std::string summary;
-  std::array<int, kMaxTechLevel> costs;
+  std::array<int, kTechCostSteps> costs;
   std::vector<std::string> parentTechRequired; // id of the parent
 };
 
@@ -59,6 +63,12 @@ std::vector<std::string> missingParents(const Research& research, const std::str
 
 /// What a technology's effect reads as at a given level.
 std::string techEffectText(const std::string& id, int level);
+
+/// Whether a technology changes something the player can reach: either a system reads it, or it
+/// is a prerequisite of one that does. A technology that is neither is a planned node. It is
+/// still drawn, so the dependency graph stays whole, but the screen badges it, because points
+/// spent on it buy nothing.
+bool technologyHasEffect(const std::string& id);
 
 // Technology effects ---------------------------------------------------------
 

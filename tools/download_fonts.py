@@ -6,34 +6,32 @@ ctx = ssl.create_default_context()
 ctx.check_hostname = False
 ctx.verify_mode = ssl.CERT_NONE
 
+# Haze Gray Eurostile family and open-source OFL counterparts
 FONTS = {
-    # Display: Cinzel
-    "Cinzel-Bold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzel/static/Cinzel-Bold.ttf",
-    "Cinzel-SemiBold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzel/static/Cinzel-SemiBold.ttf",
-    "Cinzel-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzel/static/Cinzel-Regular.ttf",
+    # Michroma: Direct OFL geometric squircle homage to Eurostile (Display, Bold)
+    "Michroma-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/michroma/Michroma-Regular.ttf",
     
-    # Header: Crimson Pro
-    "CrimsonPro-SemiBold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/crimsonpro/static/CrimsonPro-SemiBold.ttf",
-    "CrimsonPro-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/crimsonpro/static/CrimsonPro-Regular.ttf",
+    # Orbitron: Geometric sci-fi/tactical squircle typeface with multiple weights
+    "Orbitron-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/orbitron/static/Orbitron-Regular.ttf",
+    "Orbitron-Medium.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/orbitron/static/Orbitron-Medium.ttf",
+    "Orbitron-Bold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/orbitron/static/Orbitron-Bold.ttf",
+    "Orbitron-Black.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/orbitron/static/Orbitron-Black.ttf",
     
-    # Body: Alegreya Sans
-    "AlegreyaSans-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/alegreyasans/AlegreyaSans-Regular.ttf",
-    "AlegreyaSans-Medium.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/alegreyasans/AlegreyaSans-Medium.ttf",
-    "AlegreyaSans-Italic.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/alegreyasans/AlegreyaSans-Italic.ttf",
-    
-    # Numeric: Barlow Semi Condensed
+    # Numeric / Condensed: Barlow Semi Condensed & Condensed
     "BarlowSemiCondensed-SemiBold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlowsemicondensed/BarlowSemiCondensed-SemiBold.ttf",
     "BarlowSemiCondensed-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlowsemicondensed/BarlowSemiCondensed-Regular.ttf",
+    "BarlowCondensed-SemiBold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlowcondensed/BarlowCondensed-SemiBold.ttf",
+    "BarlowCondensed-Bold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlowcondensed/BarlowCondensed-Bold.ttf",
+    "BarlowCondensed-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlowcondensed/BarlowCondensed-Regular.ttf",
     
     # Mono: JetBrains Mono
-    "JetBrainsMono-Regular.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/static/JetBrainsMono-Regular.ttf",
+    "JetBrainsMono.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/static/JetBrainsMono-Regular.ttf",
 }
 
 LICENSES = {
-    "Cinzel_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzel/OFL.txt",
-    "CrimsonPro_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/crimsonpro/OFL.txt",
-    "AlegreyaSans_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/alegreyasans/OFL.txt",
-    "BarlowSemiCondensed_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlowsemicondensed/OFL.txt",
+    "Michroma_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/michroma/OFL.txt",
+    "Orbitron_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/orbitron/OFL.txt",
+    "BarlowCondensed_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlowcondensed/OFL.txt",
     "JetBrainsMono_OFL.txt": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/OFL.txt",
 }
 

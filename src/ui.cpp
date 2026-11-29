@@ -31,7 +31,7 @@ std::string App::cursor;
 // The interface is laid out in "design" pixels and rendered a little larger, so the same
 // labels and icons read on a high-resolution display without rewriting every position. Text
 // and artwork share the same bump; the bars grow with the text so nothing is clipped.
-constexpr float kUiTextScale = 1.26f;
+constexpr float kUiTextScale = 1.36f;
 constexpr float kUiIconScale = 1.24f;
 constexpr float kTopBar = 64.0f;
 constexpr float kBottomBar = 56.0f;
@@ -55,6 +55,7 @@ constexpr unsigned long long kAnimVesselCard = 0xADA8ULL;
 constexpr unsigned long long kAnimInboxPanel = 0xADA9ULL;
 // Salts for shared controls whose marker state is keyed by hand.
 constexpr unsigned long long kSaltFireControl = 0xADB1ULL;
+constexpr unsigned long long kSaltStance = 0xADB4ULL;
 constexpr unsigned long long kSaltFleetTabs = 0xADB2ULL;
 constexpr unsigned long long kSaltShipyardSort = 0xADB3ULL;
 constexpr unsigned long long kSaltFleetFilters = 0xADB4ULL;
@@ -88,7 +89,7 @@ const Texture2D* flagForOrigin(const std::string& origin);
 void drawFlag(const Texture2D& flag, Rectangle box);
 /// Draws an admiral's portrait, cropped to fill `box` without stretching it. Missing artwork
 /// falls back to the officer's initials on a dark plate.
-void drawAdmiralPortrait(const Admiral& admiral, Rectangle box);
+void drawAdmiralPortrait(FontBook& fonts, const Admiral& admiral, Rectangle box);
 
 // Defined below; the menu's picture scan needs it before that.
 std::string lower(std::string value);
@@ -238,7 +239,7 @@ constexpr Color kBevelHi     = ui::pal::PlateHi;
 constexpr Color kBevelLo     = ui::pal::PlateLo;
 constexpr Color kPanelLight  = ui::pal::Plate;
 
-constexpr Color kAccent      = ui::pal::BrassHi;   // brass = "you can touch this"
+constexpr Color kAccent      = ui::pal::BrassHi;   // intent = "you can act on this"
 constexpr Color kGold        = ui::pal::BrassHi;
 constexpr Color kSteel       = ui::pal::Steel;
 constexpr Color kText        = ui::pal::Text;
@@ -277,13 +278,12 @@ void sunkenPanel(Rectangle r) { ui::well(r); }
 /// Dark hull strip. Titles are drawn over it. It is furniture rather than a signal: no
 /// coloured spine and no lamp, only the two hard rules that set it off the plate.
 void headerStrip(Rectangle r) {
-  // A planked drawer front: the same walnut as the desk, closed along its foot with a brass
-  // rule, so a panel's title band belongs to the furniture instead of hovering over it.
+  // A title band cut from the same plate as the panel: one lit rule along the top and one
+  // darker rule along its foot. Furniture, not a signal, so no coloured spine.
   DrawRectangleRec(r, ui::pal::WalnutLo);
-  ui::drawTiled(ui::materials().wood, r, Color{214, 196, 176, 255}, r.x * 0.5f);
-  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, Fade(WHITE, 0.10f));
-  DrawLineEx({r.x, r.y + r.height - 1.0f}, {r.x + r.width - 1.0f, r.y + r.height - 1.0f}, 2.0f,
-             ui::pal::Brass);
+  DrawLineEx({r.x, r.y}, {r.x + r.width - 1.0f, r.y}, 1.0f, ui::pal::Plate);
+  DrawLineEx({r.x, r.y + r.height - 1.0f}, {r.x + r.width - 1.0f, r.y + r.height - 1.0f}, 1.0f,
+             ui::pal::PlateLo);
 }
 
 std::string number(double value) {
@@ -304,6 +304,16 @@ std::string number(double value) {
 }
 
 std::string moneyText(double value) { return "$" + number(value); }
+
+/// A running world clock, hh:mm:ss of game time. It is the one figure on the bar that always
+/// moves, so the player can read how long a siege or a crossing has been running.
+std::string clockText(double seconds) {
+  const long long total = std::max(0LL, static_cast<long long>(seconds));
+  char buffer[16];
+  std::snprintf(buffer, sizeof(buffer), "%02lld:%02lld:%02lld", total / 3600,
+                (total / 60) % 60, total % 60);
+  return buffer;
+}
 
 // Fixed two-decimal rendering, used for the passive income readout so it does not print the
 // raw double's trailing digits.
@@ -376,6 +386,15 @@ float batteryPower(const std::vector<Armament>& mounts) {
   float total = 0.0f;
   for (const Armament& mount : mounts) total += mount.power;
   return total;
+}
+
+/// The power a hull actually brings to a fight: the sum of its mounts, the same figure the
+/// player's own fleet readouts use. The catalogue's scraped "power" field is a comparison
+/// rating, not guns, so adding it on top made a pirate's plate read far stronger than the
+/// weapons it could actually fire.
+float hullPower(const NavalVessel& vessel) {
+  const float mounted = batteryPower(vessel.armament);
+  return mounted > 0.0f ? mounted : vessel.power;
 }
 
 /// The furthest reach of a battery, in game kilometres: 0 when nothing is mounted.
@@ -481,24 +500,27 @@ void healthBar(Rectangle bar, float fraction) {
 }
 
 /// Watertight cells for a hull or fleet. Damage floods inward from the bow (rightmost cell),
-/// so the readout feels like ship status rather than a generic website progress bar.
+/// so the readout feels like ship status rather than a generic website progress bar. The
+/// blocks share one dark bed and a single-pixel rule between them, the way an RTS hit-point
+/// bar reads as one bar cut into compartments instead of a row of detached pips.
 void compartmentBoard(Rectangle bounds, float fraction, int cellCount = 8) {
   const int count = std::max(1, cellCount);
   const float clamped = std::clamp(fraction, 0.0f, 1.0f);
-  const float gap = 2.0f;
+  const float gap = 1.0f;
+  DrawRectangleRec(bounds, ui::pal::HullInk);
   const float cellWidth = (bounds.width - gap * static_cast<float>(count - 1)) / count;
   const float lit = clamped * count;
   for (int i = 0; i < count; ++i) {
     const Rectangle cell{bounds.x + i * (cellWidth + gap), bounds.y, cellWidth, bounds.height};
     const float fill = std::clamp(lit - static_cast<float>(count - 1 - i), 0.0f, 1.0f);
-    const float cut = std::min(2.0f, bounds.height * 0.3f);
-    ui::fillChamfered(cell, cut, ui::pal::Well);
+    DrawRectangleRec(cell, ui::pal::Well);
     if (fill > 0.0f) {
-      Rectangle wet{cell.x, cell.y, cell.width * fill, cell.height};
-      ui::fillChamfered(wet, cut, fill >= 0.999f ? healthRamp(clamped) : Fade(healthRamp(clamped), 0.55f));
+      DrawRectangleRec({cell.x, cell.y, cell.width * fill, cell.height}, healthRamp(clamped));
     }
-    ui::outlineChamfered(cell, cut, ui::pal::PlateLo);
   }
+  // One hard rim around the whole board, not around every block: the divisions stay thin and
+  // the bar reads wide, like a StarCraft unit's health strip.
+  DrawRectangleLinesEx(bounds, 1.0f, ui::pal::HullInk);
 }
 
 }  // namespace
@@ -545,14 +567,38 @@ void App::drawStartMenu() {
   const float height = static_cast<float>(GetScreenHeight());
   const Rectangle screen{0.0f, 0.0f, width, height};
 
-  // Full-bleed background artwork (homescreen.jpg)
-  const MenuArt art = pickMenuArt();
-  const Texture2D* picture = art.path.empty() ? nullptr : cachedPhoto(art.path);
-  if (picture != nullptr) {
-    drawCover(*picture, screen);
-  } else {
-    drawPaintedSeascape(art, screen);
+  // Haze Gray in-engine tactical chart backdrop
+  DrawRectangleRec(screen, ui::pal::Ocean);
+
+  // Tactical graticule grid lines:
+  const float gridStep = 80.0f;
+  for (float gx = 0.0f; gx < width; gx += gridStep) {
+    DrawLineEx({gx, 0.0f}, {gx, height}, 1.0f, Fade(ui::pal::Text, 0.05f));
   }
+  for (float gy = 0.0f; gy < height; gy += gridStep) {
+    DrawLineEx({0.0f, gy}, {width, gy}, 1.0f, Fade(ui::pal::Text, 0.05f));
+  }
+
+  // Continental land contours:
+  const float coastY = height * 0.45f;
+  DrawTriangle({width * 0.45f, height}, {width * 0.65f, coastY}, {width, height}, Fade(ui::pal::Paper, 0.65f));
+  DrawTriangle({width * 0.65f, coastY}, {width * 0.85f, coastY - 80.0f}, {width, height}, Fade(ui::pal::Paper, 0.65f));
+  DrawLineEx({width * 0.45f, height}, {width * 0.65f, coastY}, 1.5f, Fade(ui::pal::CoastInk, 0.8f));
+  DrawLineEx({width * 0.65f, coastY}, {width * 0.85f, coastY - 80.0f}, 1.5f, Fade(ui::pal::CoastInk, 0.8f));
+
+  // Tactical Task Force plot:
+  const Vector2 tfPos{width * 0.72f, height * 0.52f};
+  const Vector2 enemyPos{width * 0.84f, height * 0.38f};
+  DrawCircleLines(static_cast<int>(tfPos.x), static_cast<int>(tfPos.y), 160.0f, Fade(ui::pal::Reach, 0.35f));
+  DrawCircleLines(static_cast<int>(tfPos.x), static_cast<int>(tfPos.y), 240.0f, Fade(ui::pal::Reach, 0.20f));
+  DrawRectangleRec({tfPos.x - 8.0f, tfPos.y - 8.0f, 16.0f, 16.0f}, ui::pal::Player);
+  DrawRectangleLinesEx({tfPos.x - 8.0f, tfPos.y - 8.0f, 16.0f, 16.0f}, 1.5f, WHITE);
+  DrawLineEx(tfPos, {tfPos.x + 90.0f, tfPos.y - 30.0f}, 1.5f, Fade(ui::pal::BrassHi, 0.75f));
+
+  // Hostile contact diamond:
+  DrawPoly(enemyPos, 4, 12.0f, 45.0f, ui::pal::Corsair);
+  DrawPolyLines(enemyPos, 4, 12.0f, 45.0f, WHITE);
+  DrawCircleLines(static_cast<int>(enemyPos.x), static_cast<int>(enemyPos.y), 110.0f, Fade(ui::pal::Alarm, 0.30f));
 
   // Atmospheric nautical vignette and dark gradient (Age of Empires 3 style)
   DrawRectangleGradientV(0, 0, static_cast<int>(width), static_cast<int>(height * 0.35f),
@@ -574,12 +620,12 @@ void App::drawStartMenu() {
 
   // Deep shadow behind plaque
   DrawRectangleRec({plaque.x + 8.0f, plaque.y + 12.0f, plaque.width, plaque.height}, Fade(BLACK, 0.70f));
-  // Carved dark walnut desk plate
+  // Dark painted deck plate
   ui::plate(plaque);
-  // Outer riveted brass frame
-  ui::brassFrame(plaque, 4.0f, true);
-  // Inset fine brass rule
-  ui::brassFrame({plaque.x + 8.0f, plaque.y + 8.0f, plaque.width - 16.0f, plaque.height - 16.0f}, 1.5f, false);
+  // Outer plate rule
+  ui::plateFrame(plaque, 4.0f, true);
+  // Inset fine rule
+  ui::plateFrame({plaque.x + 8.0f, plaque.y + 8.0f, plaque.width - 16.0f, plaque.height - 16.0f}, 1.5f, false);
 
   // Plaque Header & Title
   float y = plaque.y + 28.0f;
@@ -594,7 +640,7 @@ void App::drawStartMenu() {
   labelCentered("MARITIME THEATRE WARFARE", {plaque.x, y, plaque.width, 18.0f}, 13.0f, ui::pal::TextDim, FontWeight::Regular);
   y += 24.0f;
 
-  ui::brassRail({plaque.x + 36.0f, y, plaque.width - 72.0f, 3.0f}, true, 26.0f);
+  ui::ruleRail({plaque.x + 36.0f, y, plaque.width - 72.0f, 3.0f}, true, 26.0f);
   y += 24.0f;
 
   // Chunky Tactile RTS Action Buttons
@@ -609,7 +655,7 @@ void App::drawStartMenu() {
     ui::outlineChamfered({buttonX - 2.0f, y - 2.0f, buttonW + 4.0f, buttonH + 4.0f}, 6.0f,
                          Fade(ui::pal::BrassHi, pulse));
   }
-  if (button({buttonX, y, buttonW, buttonH}, "COMMISSION FLEET", dataLoaded_, true)) {
+  if (button({buttonX, y, buttonW, buttonH}, "Skirmish", dataLoaded_, true)) {
     startMenu_ = false;
     commissionOpen_ = true;
     commissionCountry_.clear();
@@ -619,7 +665,7 @@ void App::drawStartMenu() {
 
   // 2. RESUME OPERATIONS
   const bool hasSave = FileExists(savePath_.c_str());
-  if (button({buttonX, y, buttonW, buttonH}, "RESUME OPERATIONS", dataLoaded_ && hasSave, false)) {
+  if (button({buttonX, y, buttonW, buttonH}, "Resume game", dataLoaded_ && hasSave, false)) {
     std::string error;
     if (loadGame(game_, savePath_, error, nowMs_)) {
       startMenu_ = false;
@@ -632,13 +678,13 @@ void App::drawStartMenu() {
   y += buttonH + buttonGap;
 
   // 3. ARCHIVES
-  if (button({buttonX, y, buttonW, buttonH}, "NAVAL ARCHIVES", dataLoaded_, false)) {
+  if (button({buttonX, y, buttonW, buttonH}, "Multiplayer (Beta)", dataLoaded_, false)) {
     showToast("Bulkhead: Naval Strategy RTS · Command fleets, capture ports, dominate trade routes.");
   }
   y += buttonH + buttonGap;
 
   // 4. RETIRE / QUIT
-  if (button({buttonX, y, buttonW, buttonH}, "RETIRE / QUIT", true, false)) {
+  if (button({buttonX, y, buttonW, buttonH}, "Retire", true, false)) {
     quitRequested_ = true;
   }
   y += buttonH + buttonGap + 8.0f;
@@ -647,9 +693,6 @@ void App::drawStartMenu() {
   if (!dataLoaded_) {
     labelCentered("Game data missing from data/ directory.",
                   {plaque.x, y, plaque.width, 18.0f}, 13.0f, kRed, FontWeight::Bold);
-  } else {
-    labelCentered("SELECT AN ACTION TO COMMENCE",
-                  {plaque.x, y, plaque.width, 18.0f}, 12.0f, ui::pal::TextDim, FontWeight::SemiBold);
   }
 
   // Version stamp in bottom corner of screen
@@ -722,13 +765,118 @@ void App::drawPauseMenu() {
     selectedNaval_.clear();
     boxSelecting_ = false;
     focusField_ = -1;
-    toastQueue_.clear();
     screen_ = Screen::Map;
   }
   uiModalBypass_ = false;
 
   labelCentered("ESC / Enter resumes", {panel.x, panel.y + panel.height - 28.0f, panel.width, 18.0f},
                 12.0f, kMuted, FontWeight::SemiBold);
+}
+
+void App::drawAfterActionReport() {
+  const MatchState state = game_.matchState();
+  if (state == MatchState::InProgress) return;
+
+  const float width = static_cast<float>(GetScreenWidth());
+  const float height = static_cast<float>(GetScreenHeight());
+
+  DrawRectangle(0, 0, static_cast<int>(width), static_cast<int>(height), Fade(ui::pal::Hull, 0.85f));
+
+  const float panelW = std::min(580.0f, width - 40.0f);
+  const float panelH = 460.0f;
+  const Rectangle panel{(width - panelW) * 0.5f, (height - panelH) * 0.5f, panelW, panelH};
+
+  raisedPanel(panel);
+  const Color bannerColor = (state == MatchState::Victory) ? kGold : kRed;
+  ui::outlineChamfered(panel, 4.0f, bannerColor);
+
+  headerStrip({panel.x + 4.0f, panel.y + 4.0f, panel.width - 8.0f, 32.0f});
+  labelOutlined("AFTER-ACTION REPORT", panel.x + 18.0f, panel.y + 8.0f, 16.0f, ui::pal::TextDim);
+
+  const std::string stamp = (state == MatchState::Victory) ? "THEATRE SECURED" : "CRITICAL FAILURE";
+  const float stampW = measureText(stamp, 13.0f, FontWeight::Bold).x;
+  label(stamp, panel.x + panel.width - 18.0f - stampW, panel.y + 10.0f, 13.0f, bannerColor, FontWeight::Bold);
+
+  float y = panel.y + 46.0f;
+  if (state == MatchState::Victory) {
+    labelOutlined("VICTORY // THEATRE SECURED", panel.x + 22.0f, y, 22.0f, kGold, FontWeight::Display);
+    y += 28.0f;
+    label("Hostile rival naval forces neutralised. All regional harbours secured under your command.",
+          panel.x + 22.0f, y, 13.0f, kText);
+  } else {
+    labelOutlined("DEFEAT // FLEET & PORTS LOST", panel.x + 22.0f, y, 22.0f, kRed, FontWeight::Display);
+    y += 28.0f;
+    label("All naval squadrons destroyed and last port bastion fallen to hostile forces.",
+          panel.x + 22.0f, y, 13.0f, kText);
+  }
+
+  y += 26.0f;
+  ui::ruleRail({panel.x + 16.0f, y, panel.width - 32.0f, 2.0f});
+  y += 14.0f;
+
+  label("ENGAGEMENT TELEMETRY", panel.x + 22.0f, y, 12.0f, ui::pal::Parchment, FontWeight::SemiBold);
+  y += 22.0f;
+
+  const MatchTelemetry& t = game_.telemetry();
+  const double elapsedSec = game_.gameElapsedSeconds();
+  const int minutes = static_cast<int>(elapsedSec) / 60;
+  const int seconds = static_cast<int>(elapsedSec) % 60;
+  char timeBuf[32];
+  std::snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", minutes, seconds);
+
+  struct TelemetryRow {
+    std::string caption;
+    std::string value;
+    Color color;
+  };
+
+  const std::vector<TelemetryRow> rows = {
+      {"Operational Duration", timeBuf, kText},
+      {"Harbours Captured / Lost", std::to_string(t.portsCaptured) + " / " + std::to_string(t.portsLost),
+       t.portsCaptured >= t.portsLost ? kGreen : kRed},
+      {"Hostile Warships Sunk", std::to_string(t.enemyShipsSunk), kGold},
+      {"Friendly Hulls Lost", std::to_string(t.shipsLost), t.shipsLost > 0 ? kRed : kText},
+      {"Ammunition Expended", std::to_string(t.roundsFired) + " rounds", kText},
+      {"Commercial Freight Revenue", moneyText(t.freightRevenue), kGreen},
+  };
+
+  const float cardW = (panel.width - 56.0f) * 0.5f;
+  const float cardH = 46.0f;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const float colX = panel.x + 22.0f + (i % 2) * (cardW + 12.0f);
+    const float rowY = y + (i / 2) * (cardH + 8.0f);
+    const Rectangle box{colX, rowY, cardW, cardH};
+    sunkenPanel(box);
+    ui::plateFrame(box, 1.0f, false);
+    label(rows[i].caption, box.x + 10.0f, box.y + 6.0f, 11.0f, ui::pal::TextDim, FontWeight::SemiBold);
+    labelTabular(rows[i].value, box.x + 10.0f, box.y + 22.0f, 16.0f, rows[i].color, FontWeight::Condensed);
+  }
+
+  y += 3 * (cardH + 8.0f) + 14.0f;
+  ui::ruleRail({panel.x + 16.0f, y, panel.width - 32.0f, 2.0f});
+  y += 18.0f;
+
+  uiModalBypass_ = true;
+  const float btnW = (panel.width - 56.0f) * 0.5f;
+  if (button({panel.x + 22.0f, y, btnW, 36.0f}, "CONTINUE (SANDBOX)", true, state == MatchState::Victory)) {
+    game_.setMatchState(MatchState::InProgress);
+  }
+  if (button({panel.x + 22.0f + btnW + 12.0f, y, btnW, 36.0f}, "MAIN MENU", true, state == MatchState::Defeat)) {
+    game_.setMatchState(MatchState::InProgress);
+    startMenu_ = true;
+    navigationOpen_ = false;
+    claimListOpen_ = false;
+    modulePopupPortId_ = 0;
+    armamentPortId_ = 0;
+    shipyardPortId_ = 0;
+    infoVessel_ = nullptr;
+    selectedPort_ = nullptr;
+    selectedNaval_.clear();
+    boxSelecting_ = false;
+    focusField_ = -1;
+    screen_ = Screen::Map;
+  }
+  uiModalBypass_ = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +906,11 @@ void App::labelCenteredOutlined(const std::string& text, Rectangle bounds, float
   const Vector2 measured = measureText(text, size, weight);
   labelOutlined(text, bounds.x + (bounds.width - measured.x) * 0.5f,
                 bounds.y + (bounds.height - measured.y) * 0.5f, size, color, weight);
+}
+
+void App::labelTabular(const std::string& text, float x, float y, float size, Color color,
+                       FontWeight weight) {
+  fonts_.drawTabular(text, x, y, size * kUiTextScale, color, weight);
 }
 
 Vector2 App::measureText(const std::string& text, float size, FontWeight weight) {
@@ -820,7 +973,7 @@ bool App::button(Rectangle bounds, const std::string& text, bool enabled, bool p
                {face.x + face.width - kCut - 2.0f, face.y + 1.0f}, 1.0f,
                Fade(WHITE, hovered ? 0.26f : 0.18f));
   }
-  // A soft brass halo while a primary button is hot, so the goal button is findable when the
+  // A soft intent halo while a primary button is hot, so the goal button is findable when the
   // eye crosses a column of secondary text-buttons.
   if (hovered && !pressed) {
     ui::outlineChamfered({face.x - 2.0f, face.y - 2.0f, face.width + 4.0f, face.height + 4.0f},
@@ -967,7 +1120,7 @@ void App::sectionTitle(const std::string& text, float x, float y, float width) {
 void App::drawStatGauge(Rectangle bounds, const std::string& caption, const std::string& value,
                         float fraction, Color color) {
   sunkenPanel(bounds);
-  ui::brassFrame(bounds, 1.2f, false);
+  ui::plateFrame(bounds, 1.2f, false);
   // Every combat figure is read through this one instrument: the statistic's own stencil on the
   // left, the caption and value beside it, and the harbour-defence segmented gauge along the
   // foot. Health, defence, attack and power are never drawn four different ways.
@@ -1075,9 +1228,13 @@ void App::update(float deltaSeconds, double nowMs) {
     }
   }
 
-  // The pause menu freezes the simulation and the map input; only the global keys (ESC, save,
-  // load) keep running so the menu can be dismissed or the game written out.
-  if (pauseMenu_) {
+  // The pause menu, desk view (if autoPauseOnDesks_ is active), or match end freezes the simulation
+  // and map input; only global keys keep running so menus/desks can be navigated or dismissed.
+  const bool onDesk = (screen_ != Screen::Map) || navigationOpen_;
+  // A victory no longer stops the clock: there is no victory screen to dismiss it, so the
+  // game simply carries on in the secured theatre. Only defeat ends a run.
+  const bool matchEnded = (game_.matchState() == MatchState::Defeat);
+  if (pauseMenu_ || matchEnded || (autoPauseOnDesks_ && onDesk)) {
     handleGlobalKeys();
     return;
   }
@@ -1111,6 +1268,9 @@ void App::update(float deltaSeconds, double nowMs) {
     }
     if (game_.navalUnitById(event.entityId) != nullptr) {
       hullUnderFireUntilMs_ = nowMs + kUnderFireMs;
+      showToast((event.victimName.empty() ? std::string("Hull") : event.victimName) +
+                    " under fire",
+                kToastAlarm);
     } else if (game_.portOwned(event.entityId)) {
       portUnderFireUntilMs_[event.entityId] = nowMs + kUnderFireMs;
     }
@@ -1132,8 +1292,7 @@ void App::update(float deltaSeconds, double nowMs) {
     if (game_.portContested(portId)) {
       if (contestedOwnedPortsLastFrame_.find(portId) == contestedOwnedPortsLastFrame_.end()) {
         const Port* p = catalog_.portById(portId);
-        showToast("PORT UNDER BOMBARDMENT: " + (p ? p->name : "port") +
-                  ". Defend or mothball the fleet.",
+        showToast((p != nullptr ? p->name : std::string("Port")) + " under bombardment",
                   kToastAlarm);
         contestedOwnedPortsLastFrame_.insert(portId);
       }
@@ -1162,23 +1321,21 @@ void App::update(float deltaSeconds, double nowMs) {
     showToast(entry.second.first + " reached " + entry.second.second + ".", kToastGood);
   }
 
-  // Say once when the ledger goes red: silent upkeep bleeding is the failure new commanders
-  // notice last. The flag resets the moment the treasury is above water again.
+  // Say once when the ledger goes red. Nothing is billed for keeping a fleet at sea, so the
+  // consequence is the one the simulation actually applies: a ship that cannot afford rounds
+  // cannot fire. The flag resets the moment the treasury is above water again.
   const bool deficit = game_.money() < 0.0;
   if (deficit && !deficitAlerted_) {
     deficitAlerted_ = true;
     showToast(
-        "TREASURY IN DEFICIT. Upkeep unbilled will mothball any fleet that cannot be paid.",
+        "TREASURY IN DEFICIT. No rounds can be bought, so the guns fall silent until the "
+        "ledger is clear.",
         kToastAlarm);
   } else if (!deficit) {
     deficitAlerted_ = false;
   }
 
 
-
-  // Expire the front-of-queue toast; pop it so the next one starts immediately.
-  if (!toastQueue_.empty() && nowMs > toastQueue_.front().expiresAtMs)
-    toastQueue_.erase(toastQueue_.begin());
 
   // The right button both pans the map and issues a move order. Which one it was is decided on
   // release: a press that never travelled more than a few pixels is a click, not a drag.
@@ -1236,9 +1393,23 @@ void App::handleGlobalKeys() {
       showToast(repaired > 0 ? "Damage control: crews at work."
                              : (error.empty() ? "No selected ship can be repaired here." : error),
                 repaired > 0 ? kToastGood : (error.empty() ? kToastWarn : kToastAlarm));
+    } else if (IsKeyPressed(KEY_G)) {
+      // Two stances only: hold fast, or engage. The old hunt posture is what Engage means
+      // now, so there is no third state to cycle through.
+      int current = kPostureOffensive;
+      for (const int id : selectedNaval_) {
+        const NavalUnit* unit = game_.navalUnitById(id);
+        if (unit != nullptr) {
+          current = unit->posture;
+          break;
+        }
+      }
+      const bool holding = current == kPostureDefensive;
+      game_.setPosture(selectedNaval_, holding ? kPostureOffensive : kPostureDefensive);
+      showToast(std::string("Stance: ") + (holding ? "engage" : "hold") + ".");
     } else {
       const unsigned fireOrders[] = {kFireLight, kFireMedium, kFireHeavy, kFireAuto};
-      const KeyboardKey keys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR};
+      const KeyboardKey keys[] = {KEY_Z, KEY_X, KEY_C, KEY_V};
       for (int i = 0; i < 4; ++i) {
         if (!IsKeyPressed(keys[i])) continue;
         game_.setFireOrder(selectedNaval_, fireOrders[i]);
@@ -1247,6 +1418,39 @@ void App::handleGlobalKeys() {
                   " batteries.");
         break;
       }
+    }
+  }
+
+  // RTS Control Groups: Ctrl+1..9 to assign, 1..9 to recall
+  if (focusField_ == -1 && !pauseMenu_ && screen_ == Screen::Map) {
+    const KeyboardKey numKeys[9] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE,
+                                    KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
+    const bool ctrlDown = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    for (int i = 0; i < 9; ++i) {
+      if (!IsKeyPressed(numKeys[i])) continue;
+      const int groupNum = i + 1;
+      if (ctrlDown) {
+        if (!selectedNaval_.empty()) {
+          controlGroups_[groupNum] = selectedNaval_;
+          showToast("Control group " + std::to_string(groupNum) + " assigned (" +
+                    std::to_string(selectedNaval_.size()) + " hulls).", kToastInfo);
+        }
+      } else {
+        if (!controlGroups_[groupNum].empty()) {
+          std::vector<int> alive;
+          for (int uid : controlGroups_[groupNum]) {
+            const NavalUnit* u = game_.navalUnitById(uid);
+            if (u != nullptr && !u->sunk()) alive.push_back(uid);
+          }
+          controlGroups_[groupNum] = alive;
+          if (!alive.empty()) {
+            selectedNaval_ = alive;
+            showToast("Control group " + std::to_string(groupNum) + " recalled (" +
+                      std::to_string(alive.size()) + " hulls).", kToastGood);
+          }
+        }
+      }
+      break;
     }
   }
 
@@ -1314,6 +1518,46 @@ void App::handleGlobalKeys() {
     if (wheel != 0.0f) {
       map_.zoomAt(mouse, wheel);
       focusActive_ = false;
+    }
+  }
+
+  // Edge scrolling: holding the pointer against a screen edge pushes the chart the way a
+  // lane camera moves in a MOBA. The screen corners are their own zones: touching one drives
+  // the camera diagonally into that corner of the world at full speed, even over the top and
+  // bottom console bars, so the pointer only has to reach the corner of the screen itself.
+  {
+    constexpr float kEdge = 36.0f;
+    constexpr float kCorner = 90.0f;
+    const float screenWidth = static_cast<float>(GetScreenWidth());
+    const float screenHeight = static_cast<float>(GetScreenHeight());
+    const bool inCorner =
+        (mouse.x < kCorner || mouse.x > screenWidth - kCorner) &&
+        (mouse.y < kCorner || mouse.y > screenHeight - kCorner);
+    const bool overInstrument =
+        CheckCollisionPointRec(mouse, chartPlotBounds()) ||
+        (!selectedNaval_.empty() && CheckCollisionPointRec(mouse, navalPanelBounds())) ||
+        (indexPanelOpen_ && CheckCollisionPointRec(mouse, indexPanelBounds())) ||
+        (selectedPort_ != nullptr && mouse.x > screenWidth - 350.0f);
+    const bool canPan = !overInstrument &&
+                        (CheckCollisionPointRec(mouse, map_.viewport()) || inCorner);
+    if (canPan) {
+      const float pushX = mouse.x < kEdge ? (kEdge - mouse.x) / kEdge
+                                           : (mouse.x > screenWidth - kEdge
+                                                  ? (mouse.x - (screenWidth - kEdge)) / kEdge
+                                                  : 0.0f);
+      const float pushY = mouse.y < kEdge ? (kEdge - mouse.y) / kEdge
+                                           : (mouse.y > screenHeight - kEdge
+                                                  ? (mouse.y - (screenHeight - kEdge)) / kEdge
+                                                  : 0.0f);
+      if (pushX != 0.0f || pushY != 0.0f) {
+        // A fixed screen-speed pan, like a lane camera: the chart slides the same distance
+        // per second at every zoom instead of crawling out wide and racing close in. A true
+        // corner pushes on both axes at once, so the camera runs diagonally into it.
+        const float cornerBoost = (pushX != 0.0f && pushY != 0.0f) ? 1.35f : 1.0f;
+        const float speed = 760.0f * GetFrameTime() * cornerBoost;
+        map_.pan({pushX * speed, pushY * speed});
+        focusActive_ = false;
+      }
     }
   }
 
@@ -1397,7 +1641,6 @@ void App::draw() {
   if (screen_ == Screen::Map) drawNavalPanel();
   if (selectedPort_ != nullptr && screen_ == Screen::Map) drawPortPanel();
   if (navigationOpen_) drawNavigationPanel();
-  drawKillFeed();
   drawMessages();
   drawModulePopup();
   drawArmementPopup();
@@ -1410,6 +1653,11 @@ void App::draw() {
     focusField_ = -1;
   }
   if (pauseMenu_) drawPauseMenu();
+  // No victory screen for now: the theatre securing itself must not block the map. Defeat
+  // still gets the report so a lost game is not a silent dead end.
+  if (game_.matchState() == MatchState::Defeat) {
+    drawAfterActionReport();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,116 +1668,101 @@ void App::drawTopBar() {
   const float width = static_cast<float>(GetScreenWidth());
   const Rectangle bar{0.0f, 0.0f, width, kTopBar};
   DrawRectangleRec(bar, ui::pal::WalnutLo);
-  ui::drawTiled(ui::materials().wood, bar, Color{255, 238, 218, 255}, 0.0f);
-  ui::brassRail({0.0f, kTopBar - 4.0f, width, 4.0f}, true, 36.0f);
+  ui::ruleRail({0.0f, kTopBar - 4.0f, width, 4.0f});
 
-  const std::vector<FleetEntry> fleet = game_.fleet();
-  int underWay = 0;
-  for (const FleetEntry& entry : fleet) {
-    if (entry.busy) ++underWay;
+  // Warships, not merchant hulls. This strip sits beside PORTS and TREASURY and answers "what
+  // can fight?", while the merchant register has a screen of its own. A hull counts as engaged
+  // when it has a target, which is the same rule FleetRecap counts, so the two agree.
+  int warships = 0;
+  int engaged = 0;
+  for (const NavalUnit& unit : game_.navalUnits()) {
+    if (unit.sunk()) continue;
+    ++warships;
+    if (unit.targetBoatId != 0) ++engaged;
   }
-
-  // A regal brass-framed title stamp in the top-left
-  const Rectangle plate{10.0f, 8.0f, 190.0f, kTopBar - 16.0f};
-  sunkenPanel(plate);
-  ui::brassFrame(plate, 2.0f, true);
-  labelOutlined("BULKHEAD", plate.x + 12.0f, plate.y + 4.0f, 20.0f, kAccent);
-  label("ADMIRALTY COMMAND", plate.x + 12.0f, plate.y + 26.0f, 13.0f, ui::pal::Parchment, FontWeight::SemiBold);
 
   const bool wideCommands = width >= 1040.0f;
   const float commandsWidth = wideCommands ? 436.0f : 124.0f;
   const float commandX = width - commandsWidth - 14.0f;
   const float readoutLimit = commandX - 12.0f;
 
-  const float fontLarge = 20.0f;
-  auto readout = [&](float x, float w, const std::string& caption, const std::string& value,
-                     Color color, const std::string& small = "", Color smallColor = kMuted,
-                     const std::string& tooltip = "", const char* icon = nullptr) {
-    if (x + w > readoutLimit) return false;
-    const Rectangle box{x, 8.0f, w, kTopBar - 16.0f};
-    sunkenPanel(box);
-    ui::brassFrame(box, 1.2f, false);
-    label(caption, box.x + 9.0f, box.y + 4.0f, 13.0f, ui::pal::Parchment, FontWeight::SemiBold);
-    if (icon != nullptr) {
-      drawIconByName(icon, {box.x + box.width - 24.0f, box.y + 4.0f, 16.0f, 16.0f},
-                     Fade(ui::pal::BrassHi, 0.85f));
-    }
-    label(trimTo(value, 18), box.x + 9.0f, box.y + 21.0f, fontLarge, color, FontWeight::Bold);
+  // Resources are a single compact line each: caption, figure and rate side by side, with no
+  // plate behind them. The bar stays about the chart and the figures, not four boxes.
+  auto readout = [&](float x, const std::string& caption, const std::string& value, Color color,
+                     const std::string& small = "", Color smallColor = kMuted,
+                     const std::string& tooltip = "") -> float {
+    const float capW = measureText(caption, 12.0f, FontWeight::SemiBold).x;
+    const float valW = measureText(value, 16.0f, FontWeight::Condensed).x;
+    const float smallW =
+        small.empty() ? 0.0f : measureText(small, 11.0f, FontWeight::Condensed).x;
+    float total = capW + 6.0f + valW;
+    if (!small.empty()) total += 7.0f + smallW;
+    if (x + total > readoutLimit) return 0.0f;
+
+    label(caption, x, 30.0f, 12.0f, ui::pal::Parchment, FontWeight::SemiBold);
+    labelTabular(value, x + capW + 6.0f, 25.0f, 16.0f, color, FontWeight::Condensed);
     if (!small.empty()) {
-      const float smallWidth = measureText(small, 13.0f, FontWeight::SemiBold).x;
-      label(small, box.x + box.width - 9.0f - smallWidth, box.y + 23.0f, 13.0f, smallColor,
-            FontWeight::SemiBold);
+      labelTabular(small, x + capW + 6.0f + valW + 7.0f, 31.0f, 11.0f, smallColor,
+                   FontWeight::Condensed);
     }
-    if (!tooltip.empty() && CheckCollisionPointRec(GetMousePosition(), box)) {
+    if (!tooltip.empty() &&
+        CheckCollisionPointRec(GetMousePosition(), {x - 4.0f, 0.0f, total + 8.0f, kTopBar})) {
       setTooltip(GetMousePosition(), tooltip, caption);
     }
-    return true;
+    return total;
   };
 
+  // The world clock leads the bar, so it is never the readout that gets dropped when the
+  // window is narrow.
+  float x = 16.0f;
+  float readoutWidth = readout(x, "TIME", clockText(game_.gameElapsedSeconds()), kText, "",
+                               kMuted,
+                               "Elapsed game time. The clock runs whenever the simulation does.");
+  if (readoutWidth > 0.0f) x += readoutWidth + 18.0f;
+
   // Treasury
-  float x = 210.0f;
   const double income = game_.passiveIncomePerSecond();
-  const bool criticalDebt = income < 0.0 && (game_.money() <= 0.0 || (game_.money() / -income < 60.0));
-  if (readout(x, 176.0f, "TREASURY", moneyText(game_.money()),
-              income >= 0.0 ? kGold : kRed, twoDecimals(income) + "/s",
-              income >= 0.0 ? kGreen : kRed,
-              "Income from port fees and completed voyages, minus naval upkeep.",
-              "ui_money")) {
-    if (criticalDebt) {
-      const Rectangle box{x, 8.0f, 176.0f, kTopBar - 16.0f};
-      const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(nowMs_ * 0.008));
-      ui::outlineChamfered(box, 3.0f, Fade(kRed, pulse));
-    }
-    x += 184.0f;
-  }
-  if (readout(x, 210.0f, "FLEET",
-              std::to_string(fleet.size()) + " hulls", kText,
-              std::to_string(underWay) + " at sea", kMuted,
-              "Total naval and merchant vessels in your fleet.",
-              "warship")) {
-    x += 218.0f;
-  }
-  readout(x, 114.0f, "PORTS", std::to_string(game_.ownedPortCount()), kSteel, "", kMuted,
-          "Owned ports under your flag. Harbours generate passive tariffs and dock your forces.",
-          "port");
-  x += 122.0f;
-  readout(x, 176.0f, "RESEARCH", std::to_string(game_.researchPoints()) + " pts",
-          kGreen, "+" + std::to_string(game_.passiveResearchPoint()) + "/s", kGreen,
-          "Research points available to unlock technologies.");
-  x += 184.0f;
-  const size_t voyageCount = game_.voyages().size();
-  readout(x, 128.0f, "VOYAGES", std::to_string(voyageCount),
-          voyageCount > 0 ? kGreen : kText,
-          voyageCount > 0 ? "sailing" : "idle", kMuted,
-          "Commercial trade voyages currently sailing between ports.", "cargo");
+  
+  readoutWidth = readout(x, "TREASURY", moneyText(game_.money()),
+                               income >= 0.0 ? kGold : kRed, twoDecimals(income) + "/s",
+                               income >= 0.0 ? kGreen : kRed,
+                               "Income from port fees and completed voyages. Nothing is charged "
+                               "for keeping a fleet at sea.");
+  if (readoutWidth > 0.0f) x += readoutWidth + 18.0f;
+  readoutWidth = readout(x, "WARSHIPS", std::to_string(warships), kText,
+                         std::to_string(engaged) + " engaged", kMuted,
+                         "Warships afloat under your flag. Merchant hulls are listed on the "
+                         "Fleet screen.");
+  if (readoutWidth > 0.0f) x += readoutWidth + 18.0f;
+  readoutWidth = readout(x, "PORTS", std::to_string(game_.ownedPortCount()), kSteel, "",
+                         kMuted,
+                         "Owned ports under your flag. Harbours generate passive tariffs and "
+                         "dock your forces.");
+  if (readoutWidth > 0.0f) x += readoutWidth + 18.0f;
+  readoutWidth = readout(x, "RESEARCH", std::to_string(game_.researchPoints()), kGreen,
+                         "+" + std::to_string(game_.passiveResearchPoint()) + "/s", kGreen,
+                         "Research points available to unlock technologies.");
 
   x = commandX;
   if (button({x, 10.0f, 118.0f, kTopBar - 20.0f}, "Plot", dataLoaded_, true)) openNavigation();
-  drawIconByName("ui_plot", {x + 10.0f, kTopBar * 0.5f - 10.0f, 20.0f, 20.0f},
-                 dataLoaded_ ? ui::pal::HullInk : ui::pal::TextDim);
   x += 126.0f;
   if (wideCommands) {
     if (button({x, 10.0f, 96.0f, kTopBar - 20.0f}, "Index", dataLoaded_, indexPanelOpen_)) {
       indexPanelOpen_ = !indexPanelOpen_;
     }
-    drawIconByName("ui_index", {x + 9.0f, kTopBar * 0.5f - 9.0f, 18.0f, 18.0f},
-                   indexPanelOpen_ ? ui::pal::BrassHi : ui::pal::Text);
     x += 104.0f;
     if (button({x, 10.0f, 90.0f, kTopBar - 20.0f}, "Save", true)) {
       const bool saved = saveGame(game_, savePath_);
-      showToast(saved ? "Saved." : "Could not write the save file.", saved ? kToastGood : kToastWarn);
+      // showInfo(saved ? "Saved." : "Could not write the save file.");
     }
-    drawIconByName("ui_save", {x + 9.0f, kTopBar * 0.5f - 9.0f, 18.0f, 18.0f}, ui::pal::Text);
     x += 98.0f;
     if (button({x, 10.0f, 90.0f, kTopBar - 20.0f}, "Load", true)) {
-      drawIconByName("ui_load", {x + 9.0f, kTopBar * 0.5f - 9.0f, 18.0f, 18.0f},
-                     ui::pal::Text);
       std::string error;
       if (loadGame(game_, savePath_, error, nowMs_)) {
         combat_.reset();
-        showToast("Loaded.", kToastGood);
+        // showInfo("Loaded.");
       } else {
-        showToast(error, kToastAlarm);
+        // showInfo(error);
       }
     }
   }
@@ -1541,8 +1774,7 @@ void App::drawBottomBar() {
   const float y = height - kBottomBar;
   const Rectangle bar{0.0f, y, width, kBottomBar};
   DrawRectangleRec(bar, ui::pal::WalnutLo);
-  ui::drawTiled(ui::materials().wood, bar, Color{255, 238, 218, 255}, 96.0f);
-  ui::brassRail({0.0f, y, width, 4.0f});
+  ui::ruleRail({0.0f, y, width, 4.0f});
 
   struct Tab { const char* label; Screen screen; };
   const Tab tabs[] = {{"CHART", Screen::Map},
@@ -1555,16 +1787,16 @@ void App::drawBottomBar() {
   float activeSlot = 16.0f;
   for (const Tab& tab : tabs) {
     const bool active = screen_ == tab.screen;
-    const Rectangle bounds{x, y + 8.0f, 168.0f, kBottomBar - 14.0f};
+    const Rectangle bounds{x, y + 6.0f, 186.0f, kBottomBar - 10.0f};
     const bool hovered = CheckCollisionPointRec(GetMousePosition(), bounds);
     ui::fillChamfered(bounds, 4.0f,
                       active ? ui::pal::Walnut : (hovered ? ui::pal::HoverRow : ui::pal::Well));
     ui::outlineChamfered(bounds, 4.0f,
                          active ? ui::pal::BrassHi : (hovered ? ui::pal::PlateHi : ui::pal::PlateLo));
     if (active) {
-      ui::brassFrame(bounds, 1.5f, false);
+      ui::plateFrame(bounds, 1.5f, false);
     }
-    labelCenteredOutlined(tab.label, bounds, 16.0f,
+    labelCenteredOutlined(tab.label, bounds, 18.0f,
                           active ? ui::pal::BrassHi : (hovered ? ui::pal::Text : ui::pal::TextDim),
                           active ? FontWeight::Bold : FontWeight::SemiBold);
     if (hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -1573,10 +1805,10 @@ void App::drawBottomBar() {
       clickConsumed_ = true;
     }
     if (active) activeSlot = bounds.x;
-    x += 174.0f;
+    x += 192.0f;
   }
 
-  // The active tab's brass underline glides between the four fixed slots: one flowing
+  // The active tab's intent underline glides between the four fixed slots: one flowing
   // instrument instead of a lamp jumping between switches. The old slot is the glide's
   // starting mark, so the underline visibly travels when the desk changes.
   if (tabMarkerScreen_ != static_cast<int>(screen_)) {
@@ -1587,7 +1819,7 @@ void App::drawBottomBar() {
   const float markerGlide =
       anim::outCubic(static_cast<float>((nowMs_ - tabMarkerAtMs_) / 220.0));
   tabMarkerX_ = tabMarkerFromX_ + (activeSlot - tabMarkerFromX_) * markerGlide;
-  DrawRectangleRec({tabMarkerX_ + 6.0f, y + kBottomBar - 8.0f, 156.0f, 2.0f}, ui::pal::Brass);
+  DrawRectangleRec({tabMarkerX_ + 6.0f, y + kBottomBar - 7.0f, 174.0f, 2.0f}, ui::pal::Brass);
 
   std::string hint;
   switch (screen_) {
@@ -1607,7 +1839,15 @@ void App::drawBottomBar() {
       hint = "Theatre, cabinet and home-region standing";
       break;
   }
-  label(hint, x + 12.0f, y + 17.0f, 14.0f, kMuted);
+  label(hint, x + 12.0f, y + 16.0f, 15.0f, kMuted);
+
+  if (autoPauseOnDesks_ && ((screen_ != Screen::Map) || navigationOpen_) && !pauseMenu_) {
+    const Rectangle pausePill{width - 134.0f - 190.0f, y + 9.0f, 180.0f, kBottomBar - 14.0f};
+    sunkenPanel(pausePill);
+    const float pulse = 0.7f + 0.3f * std::sin(static_cast<float>(nowMs_ * 0.006));
+    ui::outlineChamfered(pausePill, 3.0f, Fade(ui::pal::BrassHi, pulse));
+    labelCentered("PAUSED  //  DESK VIEW", pausePill, 12.0f, Fade(ui::pal::BrassHi, pulse), FontWeight::Bold);
+  }
 
   // A way back out of the game: the menu pauses the clock, and Play resumes the same game
   // rather than starting over. Everything transient is closed so the menu is not sitting on
@@ -1624,7 +1864,6 @@ void App::drawBottomBar() {
     selectedNaval_.clear();
     boxSelecting_ = false;
     focusField_ = -1;
-    toastQueue_.clear();
     screen_ = Screen::Map;
   }
 }
@@ -1654,7 +1893,7 @@ void App::drawMapScreen() {
       selectedPort_ != nullptr && CheckCollisionPointRec(mouse, portPanelArea);
   const bool overNavalPanel =
       !selectedNaval_.empty() && CheckCollisionPointRec(mouse, navalPanelBounds());
-  const Rectangle radarScope{viewport.x + 14.0f, viewport.y + 14.0f, 226.0f, 148.0f};
+  const Rectangle radarScope = chartPlotBounds();
   const Rectangle radarBounds{radarScope.x + 6.0f, radarScope.y + 6.0f, radarScope.width - 12.0f,
                               radarScope.height - 28.0f};
   const bool overRadar = CheckCollisionPointRec(mouse, radarBounds);
@@ -1675,35 +1914,42 @@ void App::drawMapScreen() {
   // can sit under the sprite rather than over it.
   int hoveredUnitId = 0;
   if (mapHovered && mapInputAvailable && !overRadar && !overNavalPanel && !overPortPanel) {
-    hoveredUnitId = navalUnitAtScreen(mouse, 18.0f);
+    hoveredUnitId = navalUnitAtScreen(mouse, 24.0f);
   }
 
-  // --- Charted reach --------------------------------------------------------
-  // Hovering one of the player's own batteries charts the water it covers. A hostile harbour
-  // or hull is given the same readout without the ring: the player may count its guns, not see
-  // its arc of fire. A hull under the cursor wins over a harbour marker under it.
-  if (hoveredUnitId != 0) {
-    const NavalUnit* unit = game_.navalUnitById(hoveredUnitId);
-    const NavalVessel* klass =
-        unit != nullptr ? catalog_.navalVesselById(unit->classId) : nullptr;
-    if (unit != nullptr && klass != nullptr && !unit->sunk()) {
-      drawReachRing(unit->position, engagementRangeKm(klass->armament, unit->fireOrder));
-    }
-  } else if (hoveredPort != nullptr && game_.portOwned(hoveredPort->id)) {
-    std::vector<Armament> guns = hoveredPort->equippedArmement;
-    if (guns.empty()) guns.push_back(basicPortArmament());
-    drawReachRing(hoveredPort->position, batteryReachKm(guns));
-  }
-
-  // Harbour roundels sit on an ink backing so neutral paper remains legible against chart
-  // land. Ownership reads from shape first: player anchors, rival diamonds, neutral beacons.
-  const float half = map_.scale() < 3.0f ? 4.0f : (map_.scale() < 8.0f ? 5.0f : 6.0f);
-  auto factionForPort = [&](const Port& port) {
-    if (game_.portOwned(port.id)) return kBlue;
-    if (game_.portContested(port.id)) return ui::pal::Warn;
-    const std::string owner = game_.factionNameForPort(port.id);
-    return owner.empty() ? kNeutralPort : rivalColor(owner);
+  // Labels are collected first and placed after the markers, so two names on a crowded coast
+  // cannot land on top of each other.
+  struct PortLabel {
+    const Port* port = nullptr;
+    Vector2 at{};
+    float radius = 0.0f;
+    int priority = 3;
+    bool emphasised = false;
   };
+  std::vector<PortLabel> pendingLabels;
+
+  // --- Semantic zoom ---------------------------------------------------------
+  // How much detail the chart carries follows the selection's reach as it appears on screen,
+  // not the zoom number on its own: what a player is actually judging is how much water a hull
+  // covers, and that changes with the hull as much as with the scale. With nothing selected a
+  // nominal battery stands in, so the bands stay still while the cursor wanders.
+  float detailReachPx = 0.0f;
+  for (const int id : selectedNaval_) {
+    const NavalUnit* unit = game_.navalUnitById(id);
+    if (unit == nullptr || unit->sunk()) continue;
+    const NavalVessel* klass = catalog_.navalVesselById(unit->classId);
+    if (klass == nullptr) continue;
+    detailReachPx = std::max(
+        detailReachPx,
+        reachRadiusPixels(map_, engagementRangeKm(klass->armament, unit->fireOrder)));
+  }
+  if (detailReachPx <= 0.0f) detailReachPx = reachRadiusPixels(map_, 400.0f);
+  const bool theatreDetail = detailReachPx < 24.0f;
+  const bool tacticalDetail = detailReachPx > 120.0f;
+
+  // A harbour is a plain coloured point: blue for yours, the power's own colour for a rival,
+  // white for everyone else. Simple circle, no extra elements, no hover/selection rings.
+  const float radius = map_.scale() < 3.0f ? 3.0f : (map_.scale() < 8.0f ? 4.0f : 5.0f);
   for (const Port& port : catalog_.ports()) {
     if (!port.hasPosition()) continue;
     const Vector2 position = map_.project(port.position);
@@ -1711,78 +1957,76 @@ void App::drawMapScreen() {
         position.y < viewport.y - 18.0f || position.y > viewport.y + viewport.height + 18.0f) {
       continue;
     }
-    const bool hovered = hoveredPort != nullptr && hoveredPort->id == port.id;
     const bool owned = game_.portOwned(port.id);
     const bool rival = game_.factionOwningPort(port.id) >= 0;
     const bool contested = game_.portContested(port.id);
-    const bool important = owned || rival || contested || &port == selectedPort_ || hovered;
+    const bool important = owned || rival || contested || &port == selectedPort_;
+
+    Color dot = WHITE;
+    if (owned) {
+      dot = ui::pal::Player;
+    } else if (rival) {
+      const std::string holder = game_.factionNameForPort(port.id);
+      if (!holder.empty()) dot = rivalColor(holder);
+    }
+
     const bool major = port.harborSize == "L" || port.harborSize == "M";
     if (map_.scale() < 3.0f && !important) continue;
     if (map_.scale() >= 3.0f && map_.scale() < 6.0f && !important && !major) continue;
-    if (map_.scale() >= 6.0f && map_.scale() < 12.0f && !important && port.harborSize == "V") continue;
+    if (!tacticalDetail && map_.scale() >= 6.0f && map_.scale() < 12.0f && !important &&
+        port.harborSize == "V") {
+      continue;
+    }
 
-    const float radius = hovered || &port == selectedPort_ ? half + 2.0f : half;
-    const Color signal = factionForPort(port);
-    const float extent = radius + 1.5f;
-    if (owned) {
-      DrawCircleV(position, extent + 1.0f, ui::pal::Ink);
-      DrawCircleV(position, extent, signal);
-      ui::chartAnchor(position, radius * 1.15f, ui::pal::PaperHi);
-    } else if (rival) {
-      const Vector2 top{position.x, position.y - extent};
-      const Vector2 right{position.x + extent, position.y};
-      const Vector2 bottom{position.x, position.y + extent};
-      const Vector2 left{position.x - extent, position.y};
-      DrawTriangle(top, right, bottom, ui::pal::Ink);
-      DrawTriangle(top, bottom, left, ui::pal::Ink);
-      const float inset = extent - 1.5f;
-      DrawTriangle({position.x, position.y - inset}, {position.x + inset, position.y},
-                   {position.x, position.y + inset}, signal);
-      DrawTriangle({position.x, position.y - inset}, {position.x, position.y + inset},
-                   {position.x - inset, position.y}, signal);
-    } else {
-      const Rectangle beacon{position.x - extent, position.y - extent, extent * 2.0f, extent * 2.0f};
-      ui::fillChamfered(beacon, 1.5f, signal);
-      ui::outlineChamfered(beacon, 1.5f, ui::pal::Ink);
+    DrawCircleV(position, radius, dot);
+    // A selected harbour wears a small green ring, so the port the panel is dressing has a
+    // clear mark on the chart among a coast full of identical dots.
+    if (&port == selectedPort_) {
+      DrawCircleLinesV(position, radius + 4.0f, kGreen);
+      DrawCircleV(position, 1.6f, kGreen);
     }
-    if (contested) {
-      DrawCircleLinesV(position, extent + 3.0f, ui::pal::Alarm);
-      DrawLineEx({position.x - 2.0f, position.y - extent - 4.0f},
-                 {position.x + 2.0f, position.y - extent - 4.0f}, 1.5f, ui::pal::Alarm);
-    }
-    DrawLineEx({position.x + radius, position.y},
-               {position.x + radius + 3.0f, position.y}, 1.3f, signal);
 
-    if (map_.scale() >= 20.0f || hovered || &port == selectedPort_ ||
-        (owned && map_.scale() >= 6.0f)) {
-      const std::string text = trimTo(port.name, 22);
-      const Vector2 textSize = measureText(text, 11.0f, FontWeight::SemiBold);
-      float labelX = position.x + radius + 6.0f;
-      if (labelX + textSize.x > viewport.x + viewport.width - 4.0f)
-        labelX = position.x - radius - 6.0f - textSize.x;
-      const float labelY = std::clamp(position.y - textSize.y * 0.5f,
-                                      viewport.y + 2.0f,
-                                      viewport.y + viewport.height - textSize.y - 2.0f);
-      const float labelWidth = textSize.x + 10.0f;
-      ui::paperPlate({labelX - 4.0f, labelY - 2.0f, labelWidth, textSize.y + 4.0f});
-      fonts_.draw(text, labelX + 1.0f, labelY, 11.0f * kUiTextScale, ui::pal::Ink,
-                  FontWeight::SemiBold);
+    // Labels: owned, selected, hovered, or tactical detail
+    const bool wantsLabel = owned || &port == selectedPort_ || tacticalDetail ||
+                            (!theatreDetail && (major || contested || rival));
+    if (wantsLabel) {
+      const int priority = (&port == selectedPort_) ? 0 : (owned ? 1 : 2);
+      pendingLabels.push_back({&port, position, radius, priority, &port == selectedPort_});
+    }
+  }
 
-      // Ownership is named, not only coloured: a second chart plate under the harbour's own
-      // name says who holds it, so the question never needs the port panel to answer.
-      const std::string portOwner = game_.factionNameForPort(port.id);
-      // const std::string ownerTag = owned ? "YOURS" : (portOwner.empty() ? "UNCLAIMED" : portOwner);
-      // const Vector2 tagSize = measureText(ownerTag, 10.0f, FontWeight::Bold);
-      // ui::paperPlate({labelX - 4.0f, labelY + textSize.y + 3.0f, textSize.x + 10.0f,
-      //                 textSize.y + 4.0f});
-      // fonts_.draw(ownerTag, labelX + 1.0f, labelY + textSize.y + 5.0f, 10.0f * kUiTextScale,
-      //             owned ? ui::pal::Player : signal, FontWeight::Bold);
+  // Now the names, in priority order, skipping any that would sit on one already placed. An
+  // emphasised label (selected or hovered) is always drawn: the player asked for that one.
+  std::sort(pendingLabels.begin(), pendingLabels.end(),
+            [](const PortLabel& a, const PortLabel& b) { return a.priority < b.priority; });
+  // No plaque sits above a hull any more, so harbour names can use the whole chart: there
+  // is nothing riding over the ships whose slot has to be kept free.
+  std::vector<Rectangle> placedLabels;
+  int drawnLabels = 0;
+  for (const PortLabel& entry : pendingLabels) {
+    if (drawnLabels >= 60) break;
+    const std::string text = trimTo(entry.port->name, 22);
+    const Vector2 textSize = measureText(text, 11.0f, FontWeight::SemiBold);
+    float labelX = entry.at.x + entry.radius + 6.0f;
+    if (labelX + textSize.x > viewport.x + viewport.width - 4.0f) {
+      labelX = entry.at.x - entry.radius - 6.0f - textSize.x;
     }
-    if (hovered || &port == selectedPort_) {
-      ui::brackets({position.x - radius - 5.0f, position.y - radius - 5.0f,
-                    (radius + 5.0f) * 2.0f, (radius + 5.0f) * 2.0f},
-                   ui::pal::BrassHi, 5.0f);
+    const float labelY = std::clamp(entry.at.y - textSize.y * 0.5f, viewport.y + 2.0f,
+                                    viewport.y + viewport.height - textSize.y - 2.0f);
+    const Rectangle box{labelX - 4.0f, labelY - 2.0f, textSize.x + 10.0f, textSize.y + 4.0f};
+    bool clear = true;
+    for (const Rectangle& taken : placedLabels) {
+      if (CheckCollisionRecs(box, taken)) {
+        clear = false;
+        break;
+      }
     }
+    if (!clear && !entry.emphasised) continue;
+    placedLabels.push_back(box);
+    // No notePlate background - clean text on map
+    fonts_.draw(text, labelX + 1.0f, labelY, 11.0f * kUiTextScale,
+                entry.emphasised ? kAccent : ui::pal::Text, FontWeight::SemiBold);
+    ++drawnLabels;
   }
 
   // --- Fishermen ------------------------------------------------------------
@@ -1793,6 +2037,18 @@ void App::drawMapScreen() {
   if (map_.scale() >= 6.0f) {
     for (const Port& port : catalog_.ports()) {
       if (!port.hasPosition() || port.activeFisher <= 0 || !game_.portOwned(port.id)) continue;
+      // Pirates clear the fishing grounds. While a hostile hull is working the water off a
+      // harbour its crews stay in port; once that coast is clear again they put back out to
+      // sea, which is the reload the port's fishing fleet needs after a raid.
+      bool piratesNear = false;
+      for (const BotBoat& boat : game_.botBoats()) {
+        if (boat.sunk()) continue;
+        if (haversineKm(boat.position, port.position) < 650.0) {
+          piratesNear = true;
+          break;
+        }
+      }
+      if (piratesNear) continue;
       const Vector2 harbour = map_.project(port.position);
       if (harbour.x < viewport.x - 60.0f || harbour.x > viewport.x + viewport.width + 60.0f ||
           harbour.y < viewport.y - 60.0f || harbour.y > viewport.y + viewport.height + 60.0f) {
@@ -1874,15 +2130,16 @@ void App::drawMapScreen() {
     }
     const double maxDefence = std::max(1.0, game_.portDefenceMax(portId));
     const float fraction = static_cast<float>(game_.portDefence(portId) / maxDefence);
+    const float half = 3.0f;
     const Rectangle bar{screen.x - 11.0f, screen.y - half - 8.0f, 22.0f, 3.0f};
     ui::well({bar.x - 1.0f, bar.y - 1.0f, bar.width + 2.0f, bar.height + 2.0f});
     ui::segBar(bar, static_cast<float>(fraction), ui::pal::Warn, 8);
   }
 
-  // Player courses use the brass plot-pencil; the 1 px stroke stays subordinate to the hull.
+  // Player courses use the intent plot-pencil; the 1 px stroke stays subordinate to the hull.
   for (const ActiveVoyage& voyage : game_.voyages()) {
-    map_.drawRoute(voyage.route, ui::pal::Ink, 3.0f, true);
-    map_.drawRoute(voyage.route, ui::pal::BrassHi, 1.5f, true);
+    map_.drawRoute(voyage.route, ui::pal::Ink, 3.0f, false);
+    map_.drawRoute(voyage.route, ui::pal::BrassHi, 1.5f, false);
   }
 
   // The rival powers' merchant crossings. Their shipping is drawn as traffic of its own - a
@@ -1894,7 +2151,7 @@ void App::drawMapScreen() {
         run.faction >= 0 && static_cast<size_t>(run.faction) < game_.factions().size()
             ? game_.factions()[static_cast<size_t>(run.faction)].name
             : std::string("UNKNOWN");
-    map_.drawRoute(run.route, rivalColor(owner), 1.4f, true);
+    map_.drawRoute(run.route, rivalColor(owner), 1.4f, false);
 
     LatLng where;
     if (!interpolateRoutePosition(run.route, run.progress, where)) continue;
@@ -1911,6 +2168,49 @@ void App::drawMapScreen() {
                     ui::pal::PaperHi);
   }
 
+  // Hulls never overlap on the chart: every hull claims a screen-space slot and a later hull
+  // sitting inside an earlier one is pushed out along the shortest separation. Labels, health
+  // bars and markers follow the nudged position, so a formation reads as a cluster of ships
+  // instead of a single pile.
+  std::vector<std::pair<Vector2, float>> hullSlots;
+  auto separateHull = [&](Vector2 at, float radius) {
+    const Vector2 origin = at;
+    for (int pass = 0; pass < 8; ++pass) {
+      bool moved = false;
+      for (const auto& slot : hullSlots) {
+        const float minDistance = radius + slot.second;
+        float dx = at.x - slot.first.x;
+        float dy = at.y - slot.first.y;
+        float distance = std::hypot(dx, dy);
+        if (distance >= minDistance) continue;
+        if (distance < 0.001f) {
+          // Two hulls on the exact same pixel: split them along a fixed diagonal.
+          dx = 1.0f;
+          dy = 0.6f;
+          distance = std::hypot(dx, dy);
+        }
+        const float push = minDistance - distance;
+        at.x += dx / distance * push;
+        at.y += dy / distance * push;
+        moved = true;
+      }
+      if (!moved) break;
+    }
+    // The nudge is cosmetic: a hull may be shifted enough to read as its own ship, but never
+    // so far that it slides away from its own wake, health bar or the point the player
+    // clicked. A whole line of ships used to accumulate the full push and look detached from
+    // the simulation, which is what made a moving squadron appear to stutter.
+    const float shiftX = at.x - origin.x;
+    const float shiftY = at.y - origin.y;
+    const float shift = std::hypot(shiftX, shiftY);
+    const float maxPush = radius * 0.4f;
+    if (shift > maxPush) {
+      at = {origin.x + shiftX / shift * maxPush, origin.y + shiftY / shift * maxPush};
+    }
+    hullSlots.emplace_back(at, radius);
+    return at;
+  };
+
   // --- Bot boats ------------------------------------------------------------
   // The boats the player does not command: an enemy power's warships. The hull itself is an
   // ordinary boat: the same baked sprite sheet and the same untinted draw the player's own
@@ -1922,32 +2222,17 @@ void App::drawMapScreen() {
       mapHovered && mapInputAvailable ? botBoatAtScreen(mouse, 26.0f) : 0;
   for (const BotBoat& boat : game_.botBoats()) {
     if (boat.sunk()) continue;
-    const Vector2 screen = map_.project(boat.position);
-    if (screen.x < viewport.x - 48.0f || screen.x > viewport.x + viewport.width + 48.0f ||
-        screen.y < viewport.y - 48.0f || screen.y > viewport.y + viewport.height + 48.0f) {
+    const Vector2 raw = map_.project(boat.position);
+    if (raw.x < viewport.x - 48.0f || raw.x > viewport.x + viewport.width + 48.0f ||
+        raw.y < viewport.y - 48.0f || raw.y > viewport.y + viewport.height + 48.0f) {
       continue;
     }
 
     const float length = (map_.scale() > 8.0f ? 30.0f : 22.0f) * kUiIconScale;
-    if (map_.scale() < 6.0f) {
-      const float contact = std::max(7.0f, length * 0.42f);
-      const Color affiliation = rivalColor(boat.owner);
-      const Vector2 top{screen.x, screen.y - contact};
-      const Vector2 right{screen.x + contact, screen.y};
-      const Vector2 bottom{screen.x, screen.y + contact};
-      const Vector2 left{screen.x - contact, screen.y};
-      DrawLineEx(top, right, 1.5f, affiliation);
-      DrawLineEx(right, bottom, 1.5f, affiliation);
-      DrawLineEx(bottom, left, 1.5f, affiliation);
-      DrawLineEx(left, top, 1.5f, affiliation);
-    }
-    double drawHeading = boat.headingDeg;
-    if (!boat.path.empty()) {
-      double pathHeading = 0.0;
-      if (mapHeadingDegrees(boat.position, boat.path.front(), pathHeading)) {
-        drawHeading = pathHeading;
-      }
-    }
+    // Half the sprite's length apart at a minimum, so two hulls can never sit on top of each
+    // other even when the simulation parks them on the same coordinate.
+    const Vector2 screen = separateHull(raw, length * 0.55f);
+    const double drawHeading = boat.headingDeg;
     if (naval_.ready(boat.kind)) {
       naval_.drawHull(boat.kind, drawHeading, screen, length, WHITE);
     } else {
@@ -1962,60 +2247,10 @@ void App::drawMapScreen() {
       DrawTriangle(nose, right, left, kBot);
     }
 
-    // The owner's ring: the bot's colour, distinct from the green ring the player's own
-    // selection uses, so a bot hull is never mistaken for a selected one.
-    const int ring = static_cast<int>(length * 0.5f) + 2;
-    if (map_.scale() < 6.0f) {
-      const float extent = static_cast<float>(ring) + 3.0f;
-      const Color frame = rivalColor(boat.owner);
-      const Vector2 top{screen.x, screen.y - extent};
-      const Vector2 right{screen.x + extent, screen.y};
-      const Vector2 bottom{screen.x, screen.y + extent};
-      const Vector2 left{screen.x - extent, screen.y};
-      DrawLineEx(top, right, 1.4f, frame); DrawLineEx(right, bottom, 1.4f, frame);
-      DrawLineEx(bottom, left, 1.4f, frame); DrawLineEx(left, top, 1.4f, frame);
-    }
-
-    // Target marker: a selected ship is engaging this hull. The ring pulses for a moment
-    // after the order is given, then settles into a steady red bracket.
-    bool targeted = false;
-    for (const int id : selectedNaval_) {
-      const NavalUnit* unit = game_.navalUnitById(id);
-      if (unit != nullptr && unit->targetBoatId == boat.id) {
-        targeted = true;
-        break;
-      }
-    }
-    if (targeted) {
-
-      const bool fresh = attackMarkerBoatId_ == boat.id && nowMs_ < attackMarkerUntilMs_;
-      const float pulse = fresh ? 3.0f * std::sin(static_cast<float>(nowMs_) * 0.012f) : 0.0f;
-      const float h = static_cast<float>(ring) + 6.0f + pulse;
-      ui::brackets({screen.x - h, screen.y - h, h * 2.0f, h * 2.0f}, kRed, 8.0f);
-      for (const int id : selectedNaval_) {
-        const NavalUnit* unit = game_.navalUnitById(id);
-        if (unit == nullptr || unit->targetBoatId != boat.id) continue;
-        DrawLineEx(map_.project(unit->position), screen, 1.4f, ui::pal::AttackTrace);
-      }
-      // std::cout << "targetting\n"
-      App::cursor = "data/cursor/basic.png";
-    } else if (hoveredBoatId == boat.id && !selectedNaval_.empty()) {
-      DrawCircleLines(static_cast<int>(screen.x), static_cast<int>(screen.y),
-                      static_cast<float>(ring) + 5.0f, ui::pal::AttackHover);
-      // std::cout << "hovering boat\n";
+    // A hostile hull carries no plaque above it: the chart keeps that space clean, and the
+    // hover card (and the attack cursor) is what identifies a contact when the player asks.
+    if (hoveredBoatId == boat.id && !selectedNaval_.empty()) {
       App::cursor = "data/cursor/attack.png";
-    }
-
-    // At world zoom every rival's nameplate overlaps every other one, turning whole
-    // continents into a wall of text. Keep the hulls visible, but only spell out a
-    // boat when the map is close enough to read it or the player is interacting with it.
-    const Color hostileColor = rivalColor(boat.owner);
-    const bool showBotCaption = map_.scale() >= 6.0f || hoveredBoatId == boat.id || targeted;
-    if (showBotCaption) {
-      const std::string caption = boat.owner + " - " + boat.name;
-      const Vector2 text = measureText(caption, 15.0f, FontWeight::SemiBold);
-      label(caption, screen.x - text.x * 0.5f, screen.y - length * 0.75f - 16.0f, 15.0f,
-            hostileColor, FontWeight::SemiBold);
     }
 
     if (boat.sunk()) continue;
@@ -2028,88 +2263,43 @@ void App::drawMapScreen() {
     }
   }
 
+  // A hostile or unknown harbour is a target just like an enemy hull, so the cursor says so
+  // before the right click: the same attack cursor is used for both.
+  if (!selectedNaval_.empty() && mapInputAvailable && hoveredPort != nullptr &&
+      !game_.portOwned(hoveredPort->id)) {
+    App::cursor = "data/cursor/attack.png";
+  }
+
   // --- Naval units ----------------------------------------------------------
-  // Courses first, so a hull always rides on top of the line it is sailing along.
-  for (const NavalUnit& unit : game_.navalUnits()) {
-    if (unit.sunk() || unit.path.size() < 1) continue;
-    std::vector<LatLng> course{unit.position};
-    course.insert(course.end(), unit.path.begin(), unit.path.end());
-    map_.drawRoute(course, navalSelected(unit.id) ? ui::pal::BrassHi : kSteel, 1.6f, true);
-  }
-
-  // A measured order preview makes the right-click system legible before the order is issued.
-  if (!selectedNaval_.empty() && mapHovered && !overRadar && !overPortPanel && !overNavalPanel &&
-      mapInputAvailable && hoveredUnitId == 0 && hoveredPort == nullptr) {
-    const NavalUnit* lead = game_.navalUnitById(selectedNaval_.front());
-    if (lead != nullptr) {
-      const LatLng target = map_.unproject(mouse);
-      const bool land = router_.isLandAt(target.lat, target.lng);
-      const Vector2 from = map_.project(lead->position);
-      const std::vector<LatLng> course = land ? std::vector<LatLng>{}
-                                               : game_.navalCourse(lead->position, target);
-      const bool validCourse = course.size() >= 2;
-      if (validCourse) map_.drawRoute(course, ui::pal::BrassHi, 1.6f, true);
-      const Color orderColor = validCourse ? ui::pal::BrassHi : ui::pal::Alarm;
-      if (!validCourse) {
-        DrawLineEx(from, mouse, 1.0f, Fade(orderColor, 0.55f));
-      }
-      double bearing = 0.0;
-      double distanceKm = 0.0;
-      if (validCourse) {
-        mapHeadingDegrees(course[0], course[1], bearing);
-        for (size_t i = 1; i < course.size(); ++i) {
-          distanceKm += haversineKm(course[i - 1], course[i]);
-        }
-      }
-      char courseText[64];
-      if (validCourse) {
-        std::snprintf(courseText, sizeof(courseText), "BRG %03d  SEA %s KM",
-                      static_cast<int>(bearing), number(distanceKm).c_str());
-      } else {
-        std::snprintf(courseText, sizeof(courseText), "NO SAFE COURSE");
-      }
-        const float labelX = std::clamp(mouse.x + 14.0f, viewport.x + 4.0f,
-                                      viewport.x + viewport.width - 150.0f);
-      const float labelY = std::clamp(mouse.y + 14.0f, viewport.y + 4.0f,
-                                      viewport.y + viewport.height - 24.0f);
-      ui::paperPlate({labelX - 5.0f, labelY - 3.0f, 148.0f, 22.0f});
-      fonts_.draw(courseText, labelX, labelY, 11.0f * kUiTextScale, ui::pal::Ink,
-                  FontWeight::SemiBold);
-    }
-  }
-
+  // No course is traced while ships are selected: the chart stays clean and the right-click
+  // marker confirms the order after it is given.
   for (const NavalUnit& unit : game_.navalUnits()) {
     if (unit.sunk()) continue;
-    const Vector2 screen = map_.project(unit.position);
-    if (screen.x < viewport.x - 48.0f || screen.x > viewport.x + viewport.width + 48.0f ||
-        screen.y < viewport.y - 48.0f || screen.y > viewport.y + viewport.height + 48.0f) {
+    const Vector2 raw = map_.project(unit.position);
+    if (raw.x < viewport.x - 48.0f || raw.x > viewport.x + viewport.width + 48.0f ||
+        raw.y < viewport.y - 48.0f || raw.y > viewport.y + viewport.height + 48.0f) {
       continue;
     }
 
     const bool selected = navalSelected(unit.id);
-    const float length = (map_.scale() > 8.0f ? 34.0f : 24.0f) * kUiIconScale;
+    // A selected hull is drawn a quarter larger, so the ship the player has just taken
+    // command of is unmistakable without a marker cluttering the water.
+    const float length = (map_.scale() > 8.0f ? 34.0f : 24.0f) * kUiIconScale *
+                         (selected ? 1.25f : 1.0f);
+    const Vector2 screen = separateHull(raw, length * 0.55f);
 
-    if (map_.scale() < 6.0f) {
-      const float h = length * 0.62f;
-      const Rectangle frame{screen.x - h, screen.y - h * 0.72f, h * 2.0f, h * 1.44f};
-      const Color frameColor = selected ? ui::pal::BrassHi : ui::pal::Player;
-      DrawRectangleRec({frame.x - 1.0f, frame.y - 1.0f, frame.width + 2.0f, frame.height + 2.0f},
-                       Fade(ui::pal::Ink, 0.82f));
-      DrawRectangleLinesEx(frame, selected ? 2.0f : 1.2f, frameColor);
-      if (selected) ui::brackets({frame.x - 3.0f, frame.y - 3.0f, frame.width + 6.0f,
-                                  frame.height + 6.0f}, ui::pal::BrassHi, 5.0f);
-    } else if (selected) {
-      const float h = length * 0.55f;
-      ui::brackets({screen.x - h, screen.y - h, h * 2.0f, h * 2.0f}, kGold);
+    // Selection ring under the hull, the same green the ports use. It is an ellipse rather
+    // than a circle: the chart is an oblique aerial view, so a ring lying on the water is
+    // foreshortened fore-and-aft like the hull above it.
+    if (selected) {
+      DrawEllipseLines(static_cast<int>(screen.x), static_cast<int>(screen.y), length * 0.72f,
+                       length * 0.4f, Fade(kGreen, 0.9f));
     }
 
-    double drawHeading = unit.headingDeg;
-    if (!unit.path.empty()) {
-      double pathHeading = 0.0;
-      if (mapHeadingDegrees(unit.position, unit.path.front(), pathHeading)) {
-        drawHeading = pathHeading;
-      }
-    }
+    // The hull faces the way it is actually pointing, not the waypoint it is heading for: the
+    // simulation turns it toward its course every step, so the sprite stays true through a
+    // turn instead of snapping at the waypoint.
+    const double drawHeading = unit.headingDeg;
     if (naval_.ready(unit.kind)) {
       const Color tint = unit.kind == NavalModelKind::submarine ? ui::pal::SubmarineTint
                                                                 : ui::pal::VesselTint;
@@ -2126,6 +2316,32 @@ void App::drawMapScreen() {
                           screen.y + std::sin(angle - 2.4f) * size};
       DrawTriangle(nose, right, left,
                    unit.kind == NavalModelKind::submarine ? kSteel : kBlue);
+    }
+
+    // A selected hull names itself under the boat: one compact plate carrying the class, its
+    // power figure and the life bar. Nothing rides above the hull, so the selected ship reads
+    // as a single bottom readout instead of a stack of floating plates.
+    if (selected) {
+      const std::string name = trimTo(unit.className.empty() ? unit.type : unit.className, 22);
+      const NavalVessel* klass = catalog_.navalVesselById(unit.classId);
+      const std::string figure = number(klass != nullptr ? hullPower(*klass) : 0.0f);
+      const Vector2 text = measureText(name, 12.0f, FontWeight::SemiBold);
+      const Vector2 figureSize = measureText(figure, 12.0f, FontWeight::Bold);
+      const float plateWidth = std::max(112.0f, text.x + figureSize.x + 44.0f);
+      const float plateHeight = 26.0f;
+      float plateY = screen.y + length * 0.62f + 10.0f;
+      plateY = std::min(plateY, viewport.y + viewport.height - plateHeight - 4.0f);
+      const Rectangle plate{screen.x - plateWidth * 0.5f, plateY, plateWidth, plateHeight};
+      ui::fillChamfered(plate, 3.0f, Fade(ui::pal::Well, 0.92f));
+      ui::outlineChamfered(plate, 3.0f, Fade(kGreen, 0.75f));
+      drawIconByName("stat_power", {plate.x + 3.0f, plate.y + 3.0f, 12.0f, 12.0f}, kGold);
+      label(name, plate.x + 19.0f, plate.y + 2.0f, 12.0f, kText, FontWeight::SemiBold);
+      label(figure, plate.x + plate.width - 6.0f - figureSize.x, plate.y + 2.0f, 12.0f, kGold,
+            FontWeight::Bold);
+      if (unit.maxHealth > 0.0f) {
+        compartmentBoard({plate.x + 5.0f, plate.y + plate.height - 9.0f, plate.width - 10.0f, 5.0f},
+                         unit.health / unit.maxHealth, 10);
+      }
     }
   }
 
@@ -2144,11 +2360,12 @@ void App::drawMapScreen() {
     double heading = 0.0;
     if (!mapHeadingDegrees(position, ahead, heading)) heading = 0.0;
 
-    const Vector2 screen = map_.project(position);
-    if (screen.x < viewport.x - 90.0f || screen.x > viewport.x + viewport.width + 90.0f ||
-        screen.y < viewport.y - 90.0f || screen.y > viewport.y + viewport.height + 90.0f) {
+    const Vector2 raw = map_.project(position);
+    if (raw.x < viewport.x - 90.0f || raw.x > viewport.x + viewport.width + 90.0f ||
+        raw.y < viewport.y - 90.0f || raw.y > viewport.y + viewport.height + 90.0f) {
       continue;
     }
+    const Vector2 screen = separateHull(raw, 24.0f);
 
     const float angle = static_cast<float>((heading - 90.0) * PI / 180.0);
     const Vector2 forward{std::cos(angle), std::sin(angle)};
@@ -2166,12 +2383,9 @@ void App::drawMapScreen() {
                  ui::pal::Wake);
     }
 
-    // Pulsing ring, so the eye finds the vessel even at world zoom.
-    const float pulse = 2.0f * std::sin(static_cast<float>(nowMs_) * 0.006f);
-    DrawCircleLines(static_cast<int>(screen.x), static_cast<int>(screen.y),
-                    25.0f + pulse, ui::pal::SignalAmber);
-
-    // The crossing the index is following wears a brass bracket until another is chosen.
+    // The crossing the index is following, or the one the player clicked, wears an intent
+    // bracket until another is chosen. There is no ring under the hull: a merchantman is a
+    // contact like any other until the player asks for its manifest.
     if (!highlightVoyageId_.empty() && voyage.id == highlightVoyageId_) {
       const float h = 30.0f;
       ui::brackets({screen.x - h, screen.y - h, h * 2.0f, h * 2.0f}, ui::pal::BrassHi, 9.0f);
@@ -2182,7 +2396,9 @@ void App::drawMapScreen() {
     // silhouette is kept only for a build with no models installed.
     constexpr float kHullLength = 38.0f;
     constexpr float kHullBeam = 14.0f;
-    if (naval_.ready(NavalModelKind::other)) {
+    if (naval_.ready(NavalModelKind::merchant)) {
+      naval_.drawHull(NavalModelKind::merchant, heading, screen, kHullLength, WHITE);
+    } else if (naval_.ready(NavalModelKind::other)) {
       naval_.drawHull(NavalModelKind::other, heading, screen, kHullLength, WHITE);
     } else {
       const Vector2 hull[5] = {
@@ -2200,8 +2416,10 @@ void App::drawMapScreen() {
                        ui::pal::CargoPaper);
     }
 
-    // Nameplate: vessel, destination and progress, on a dark plate that stays legible
-    // over land, ocean and bot-boat captions.
+    // Manifest card: only the crossing the player has clicked. Unclicked traffic keeps the
+    // chart clean; the vessel, its destination and its run are one click away.
+    const bool inspected = voyage.id == selectedVoyageId_ || voyage.id == highlightVoyageId_;
+    if (!inspected) continue;
     const Vessel* vessel = catalog_.vesselById(voyage.vesselId);
     const Port* destination = catalog_.portById(voyage.toPortId);
     const std::string owner = vessel != nullptr && !vessel->companyName.empty()
@@ -2223,9 +2441,9 @@ void App::drawMapScreen() {
     plateX = std::clamp(plateX, viewport.x + 6.0f, viewport.x + viewport.width - plateW - 6.0f);
     float plateY = screen.y - 58.0f - plateH;
     if (plateY < viewport.y + 6.0f) plateY = screen.y + 34.0f;
-    ui::paperPlate({plateX, plateY, plateW, plateH});
-    label(caption, plateX + 8.0f, plateY + 4.0f, 14.0f, ui::pal::Ink, FontWeight::SemiBold);
-    label(progress, plateX + 8.0f, plateY + 5.0f + captionSize.y, 12.0f, ui::pal::Ink,
+    ui::notePlate({plateX, plateY, plateW, plateH});
+    label(caption, plateX + 8.0f, plateY + 4.0f, 14.0f, ui::pal::Text, FontWeight::SemiBold);
+    label(progress, plateX + 8.0f, plateY + 5.0f + captionSize.y, 12.0f, ui::pal::TextDim,
           FontWeight::Regular);
   }
 
@@ -2238,12 +2456,14 @@ void App::drawMapScreen() {
   drawNavalOverlays(viewport);
 
   // --- Hovered bot boat readout --------------------------------------------
-  // Concise Age of Empires 3 style vessel hover card: name, country origin, life
+  // A hostile contact reports its power, never its name: the card leads with the stat icon
+  // and the class's total power, with its hull readout underneath.
   if (hoveredBoatId != 0 && mapInputAvailable) {
     const BotBoat* boat = game_.botBoatById(hoveredBoatId);
     if (boat != nullptr && !boat->sunk()) {
-      drawBoatHoverCard(map_.project(boat->position), boat->name,
-                        boat->owner.empty() ? "UNKNOWN" : boat->owner,
+      const NavalVessel* klass = catalog_.navalVesselById(boat->classId);
+      drawBoatHoverCard(map_.project(boat->position),
+                        number(klass != nullptr ? hullPower(*klass) : 0.0f), "",
                         boat->health, boat->maxHealth, rivalColor(boat->owner));
     }
   }
@@ -2321,11 +2541,6 @@ void App::drawMapScreen() {
     DrawLineEx({box.x + box.width, box.y + box.height}, {box.x, box.y + box.height},
                1.0f, ui::pal::BrassHi);
     DrawLineEx({box.x, box.y + box.height}, {box.x, box.y}, 1.0f, ui::pal::BrassHi);
-    for (float x = box.x; x < box.x + box.width; x += 10.0f)
-      DrawLineEx({x, box.y}, {std::min(x + 5.0f, box.x + box.width), box.y}, 2.0f, ui::pal::Hull);
-    for (float x = box.x; x < box.x + box.width; x += 10.0f)
-      DrawLineEx({x, box.y + box.height},
-                 {std::min(x + 5.0f, box.x + box.width), box.y + box.height}, 2.0f, ui::pal::Hull);
   }
 
   // --- Map input: selection and move orders ---------------------------------
@@ -2335,9 +2550,26 @@ void App::drawMapScreen() {
       !overIndexPanel) {
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
       const bool additive = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-      const int unitId = navalUnitAtScreen(mouse, 18.0f);
+      const int unitId = navalUnitAtScreen(mouse, 24.0f);
       const Port* hitPort =
           unitId == 0 ? map_.portAtScreen(catalog_.ports(), mouse, 14.0f) : nullptr;
+
+      // A merchantman under the cursor is a contact of its own: clicking it opens its
+      // manifest card. This is the only time a trade hull shows any information.
+      std::string voyageHit;
+      if (unitId == 0 && hitPort == nullptr) {
+        float bestDistance = 26.0f;
+        for (const ActiveVoyage& voyage : game_.voyages()) {
+          LatLng at;
+          if (!interpolateRoutePosition(voyage.route, voyage.progress, at)) continue;
+          const Vector2 pos = map_.project(at);
+          const float distance = std::hypot(pos.x - mouse.x, pos.y - mouse.y);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            voyageHit = voyage.id;
+          }
+        }
+      }
 
       if (unitId != 0) {
         if (additive) {
@@ -2346,9 +2578,17 @@ void App::drawMapScreen() {
           selectNavalUnit(unitId);
         }
         selectedPort_ = nullptr;
+        selectedVoyageId_.clear();
         clickConsumed_ = true;
       } else if (hitPort != nullptr) {
         selectedPort_ = hitPort;
+        if (!additive) selectedNaval_.clear();
+        selectedVoyageId_.clear();
+        clickConsumed_ = true;
+      } else if (!voyageHit.empty()) {
+        selectedVoyageId_ = voyageHit;
+        highlightVoyageId_ = voyageHit;
+        selectedPort_ = nullptr;
         if (!additive) selectedNaval_.clear();
         clickConsumed_ = true;
       } else {
@@ -2356,6 +2596,7 @@ void App::drawMapScreen() {
         // chart always returns to the map. It also begins a box selection, so a whole task
         // force can be swept up at once.
         selectedPort_ = nullptr;
+        selectedVoyageId_.clear();
         if (!additive) selectedNaval_.clear();
         boxSelecting_ = true;
         boxStart_ = mouse;
@@ -2758,7 +2999,7 @@ void App::drawPortPanel() {
     const Rectangle band{panel.x + 14.0f, y, panel.width - 28.0f, 32.0f};
     const Color tone = ownedPort ? kGreen : (portOwner.empty() ? ui::pal::Parchment : kRed);
     ui::fillChamfered(band, 3.0f, ownedPort ? ui::pal::WalnutLo : ui::pal::Well);
-    ui::brassFrame(band, 1.5f, false);
+    ui::plateFrame(band, 1.5f, false);
     if (flag != nullptr) drawFlag(*flag, {band.x + 6.0f, band.y + 6.0f, 28.0f, 18.0f});
     const std::string bandText =
         ownedPort ? "COMMAND PORT  ·  LEVEL " + std::to_string(game_.portLevel(port.id)) + " / " +
@@ -2850,7 +3091,7 @@ void App::drawPortPanel() {
           panel.x + 14.0f + static_cast<float>(i % 3) * (serviceWidth + serviceGap),
           y + static_cast<float>(i / 3) * (serviceHeight + serviceGap), serviceWidth, serviceHeight};
       sunkenPanel(service);
-      ui::brassFrame(service, 1.0f, false);
+      ui::plateFrame(service, 1.0f, false);
       const Color serviceTone = ui::pal::BrassHi;
       if (!drawIconByName(activeServices[i].icon,
                           {service.x + 5.0f, service.y + 6.0f, 22.0f, 22.0f}, serviceTone)) {
@@ -2953,9 +3194,10 @@ void App::drawPortPanel() {
 
   if (trade != nullptr) {
     const int maxRows = std::max(0, static_cast<int>((modulesLabelY - y - 54.0f) / 18.0f));
-    const int exports = std::min({static_cast<int>(trade->exports.size()), 5, maxRows});
+    // Top three each way: the panel lists the trade that matters, not the whole register.
+    const int exports = std::min({static_cast<int>(trade->exports.size()), 3, maxRows});
     const int imports = std::max(
-        0, std::min({static_cast<int>(trade->imports.size()), 5, maxRows - exports}));
+        0, std::min({static_cast<int>(trade->imports.size()), 3, maxRows - exports}));
 
     if (exports > 0) {
       sectionTitle("TOP EXPORTS", panel.x + 14.0f, y, panel.width - 28.0f);
@@ -3036,7 +3278,7 @@ void App::drawPortPanel() {
       sunkenPanel(box);
       drawModuleGlyph(-1, {box.x + box.width * 0.5f, box.y + box.height * 0.5f}, 25.0f,
                       owned && hovered ? ui::pal::BrassHi : ui::pal::TextDim);
-      // An empty slot on your own harbour invites the pointer: its brass rim breathes so
+      // An empty slot on your own harbour invites the pointer: its intent rim breathes so
       // the eye catches a live affordance rather than a hole.
       if (owned && hovered) {
         ui::outlineChamfered(box, 4.0f,
@@ -3076,14 +3318,26 @@ void App::drawPortPanel() {
             std::to_string(port.maxFisher),
         panel.x + 14.0f, fisherRowY + 8.0f, 15.0f, kAccent, FontWeight::SemiBold);
   const double fisherCost = game_.fishermanHireCost(port.id);
-  if (owned &&
-      button({panel.x + panel.width - 14.0f - fisherButtonWidth, fisherRowY, fisherButtonWidth,
-              30.0f},
-             "Hire fisherman  " + moneyText(fisherCost),
-             port.activeFisher < port.maxFisher && game_.money() >= fisherCost &&
-                 game_.isTechAcquired("fishing"))) {
-    std::string error;
-    if (!game_.hireFisherman(port.id, error)) showToast(error, kToastAlarm);
+  if (owned) {
+    const bool crewRoom = port.activeFisher < port.maxFisher;
+    const bool canPay = game_.money() >= fisherCost;
+    const bool hasTech = game_.isTechAcquired("fishing");
+    const Rectangle hire{panel.x + panel.width - 14.0f - fisherButtonWidth, fisherRowY,
+                         fisherButtonWidth, 30.0f};
+    if (button(hire, "Hire fisherman " + moneyText(fisherCost),
+               crewRoom && canPay && hasTech)) {
+      std::string error;
+      if (!game_.hireFisherman(port.id, error)) showToast(error, kToastAlarm);
+    }
+    // A greyed control with no explanation reads as broken. The button stays shut, and the
+    // hover says which of the three reasons is holding it shut.
+    if ((!crewRoom || !canPay || !hasTech) && CheckCollisionPointRec(GetMousePosition(), hire)) {
+      setTooltip(GetMousePosition(),
+                 !hasTech ? "Fishing crews need the fishing technology."
+                          : (!crewRoom ? "Every berth here already has a crew."
+                                       : "The treasury cannot cover the hire."),
+                 "HIRE FISHERMAN", 230.0f);
+    }
   }
 
   if (owned) {
@@ -3307,8 +3561,19 @@ void App::drawModulePopup() {
     label(trimTo(module.moduleDescription, 44), row.x + 10.0f, row.y + 25.0f, 13.0f, kMuted);
 
     const Rectangle action{row.x + row.width - 146.0f, row.y + 7.0f, 136.0f, row.height - 14.0f};
+    // Only the shipyard (id 2) is read by the simulation. The rest are catalogue entries, so
+    // they are marked rather than sold: a module that changes nothing is not a product.
+    const bool planned = module.module_id != 2;
     if (already) {
       button(action, "Fitted", false, true);
+    } else if (planned) {
+      button(action, "Planned", false, false);
+      if (CheckCollisionPointRec(GetMousePosition(), action)) {
+        setTooltip(GetMousePosition(),
+                   "No simulation effect yet, so it is not for sale. Only the shipyard module "
+                   "changes what a harbour can do.",
+                   "MODULE");
+      }
     } else if (button(action, "Equip  " + moneyText(module.moduleCost), canEquip, true)) {
       std::string error;
       if (game_.installPortModule(port->id, module.module_id, module.moduleCost, error)) {
@@ -3388,10 +3653,30 @@ void App::drawShipyardPanel() {
   const std::string homeNation = catalog_.countryNameFor(port->country);
 
   // --- Filter the naval catalog ----------------------------------------------
+  // Which technology puts a class on the slipway. This is a table rather than a chain of
+  // if/else because a chain falls off its own end: the shipped catalog carries aircraft
+  // carriers, amphibious vessels, mine warfare and auxiliaries, none of which the old code
+  // named, so 153 classes were invisible in every harbour, forever, with nothing saying why.
+  // An unrecognised type is shown instead of hidden, so new data can never vanish silently.
+  auto techGateFor = [](const std::string& type) -> const char* {
+    if (type == "Aircraft carrier") return "cruiser";
+    if (type == "Amphibious vessel") return "destroyer";
+    if (type == "Mine warfare") return "corvette";
+    if (type == "Corvette") return "corvette";
+    if (type == "Frigate") return "frigate";
+    if (type == "Submarine") return "submarine";
+    if (type == "Destroyer") return "destroyer";
+    if (type == "Cruiser") return "cruiser";
+    // Patrol vessels, unmanned hulls and auxiliaries are laid down from the start: a yard that
+    // cannot build a tug is not a yard.
+    return nullptr;
+  };
+
   const std::vector<NavalVessel>& all = catalog_.navalVessels();
   std::vector<const NavalVessel*> shown;
   shown.reserve(all.size());
   int sameNation = 0;
+  int lockedOut = 0;
   for (const NavalVessel& vessel : all) {
     if (navalFromNation(vessel, port->country, homeNation)) ++sameNation;
 
@@ -3399,20 +3684,9 @@ void App::drawShipyardPanel() {
                                 vessel.manufacturer, vessel.navies}) ) {
       continue;
     }
-    //check that this type of boat is unlocked
-    if(vessel.type == "Unmanned vessel" || vessel.type == "Patrol vessel"){
-      shown.push_back(&vessel);
-    }else if(vessel.type == "Corvette" && game_.isTechAcquired("corvette")){
-      shown.push_back(&vessel);
-    }else if(vessel.type == "Frigate" && game_.isTechAcquired("frigate")){
-      shown.push_back(&vessel);
-    }else if(vessel.type == "Submarine" && game_.isTechAcquired("submarine")){
-      shown.push_back(&vessel);
-    }else if(vessel.type == "Destroyer" && game_.isTechAcquired("destroyer")){
-      shown.push_back(&vessel);
-    }else if(vessel.type == "Cruiser" && game_.isTechAcquired("cruiser")){
-      shown.push_back(&vessel);
-    }
+    const char* gate = techGateFor(vessel.type);
+    if (gate != nullptr && !game_.isTechAcquired(gate)) ++lockedOut;
+    shown.push_back(&vessel);
   }
 
   const float contentBottom = panel.y + panel.height - 46.0f;
@@ -3433,8 +3707,17 @@ void App::drawShipyardPanel() {
     shipyardSort_ = picked;
     shipyardScroll_ = 0.0f;
   }
+  // A locked class is still listed, wearing the technology it needs: a catalog that hides what
+  // the player has not researched yet makes research feel like nothing happened.
+  auto isLocked = [&](const NavalVessel* vessel) {
+    const char* gate = techGateFor(vessel->type);
+    return gate != nullptr && !game_.isTechAcquired(gate);
+  };
   std::stable_sort(shown.begin(), shown.end(),
                    [&](const NavalVessel* a, const NavalVessel* b) {
+                     const bool lockedA = isLocked(a);
+                     const bool lockedB = isLocked(b);
+                     if (lockedA != lockedB) return !lockedA;
                      switch (shipyardSort_) {
                        case 1:
                          return a->totalDamage() > b->totalDamage();
@@ -3453,8 +3736,11 @@ void App::drawShipyardPanel() {
                      }
                    });
 
+  // The count says what the slipway is withholding as well as what it offers, so a missing
+  // class reads as "not researched yet" instead of as a gap in the catalog.
   label(std::to_string(shown.size()) + " classes  |  " + std::to_string(sameNation) +
-            " from " + (homeNation.empty() ? port->country : homeNation),
+            " from " + (homeNation.empty() ? port->country : homeNation) +
+            (lockedOut > 0 ? "  |  " + std::to_string(lockedOut) + " need research" : ""),
         panel.x + 16.0f, panel.y + 108.0f, 13.0f, kMuted, FontWeight::SemiBold);
 
   const Rectangle list{panel.x + 16.0f, panel.y + 126.0f, leftWidth,
@@ -3479,6 +3765,8 @@ void App::drawShipyardPanel() {
 
     const NavalVessel& vessel = *shown[index];
     const bool fromHome = navalFromNation(vessel, port->country, homeNation);
+    const char* gate = techGateFor(vessel.type);
+    const bool locked = gate != nullptr && !game_.isTechAcquired(gate);
     const Rectangle row{list.x, rowY, list.width, itemHeight - 4.0f};
     const bool rowHovered = overList && CheckCollisionPointRec(mouse, row);
     const bool rowSelected = shipyardSelectedId_ == vessel.id;
@@ -3501,22 +3789,30 @@ void App::drawShipyardPanel() {
     const double cost = navalUnitCost(vessel, fromHome);
     const bool affordable = game_.money() + 1e-9 >= cost;
     label(trimTo(vessel.shipName, 24), textX, row.y + 3.0f, 17.0f,
-          fromHome ? kGreen : kText, FontWeight::SemiBold);
+          locked ? kMuted : (fromHome ? kGreen : kText), FontWeight::SemiBold);
     const std::string meta =
         (vessel.type.empty() ? "Unknown class" : vessel.type) + "  |  " +
         (vessel.origin.empty() ? "unknown origin" : vessel.origin);
     label(trimTo(meta, 30), textX, row.y + 28.0f, 14.0f, kMuted);
 
-    // A class the treasury cannot pay for still prices up, and says what is missing clearly
+    // A class the treasury cannot pay for still prices up, and says what is missing clearly.
+    // A locked class names the technology instead of the money, because no amount of money
+    // opens it.
     const std::string price = moneyText(cost);
-    label(price, row.x + row.width - 8.0f - measureText(price, 15.0f, FontWeight::Bold).x,
-          row.y + 4.0f, 15.0f, affordable ? kGold : kRed, FontWeight::Bold);
-    if (!affordable) {
+    if (locked) {
+      const std::string needs = "NEEDS " + std::string(gate);
+      label(needs, row.x + row.width - 8.0f - measureText(needs, 12.0f, FontWeight::Bold).x,
+            row.y + 15.0f, 12.0f, kGold, FontWeight::Bold);
+    } else {
+      label(price, row.x + row.width - 8.0f - measureText(price, 15.0f, FontWeight::Bold).x,
+            row.y + 4.0f, 15.0f, affordable ? kGold : kRed, FontWeight::Bold);
+    }
+    if (!locked && !affordable) {
       const std::string shortfall = "NEED " + moneyText(cost - game_.money());
       label(shortfall,
             row.x + row.width - 8.0f - measureText(shortfall, 12.0f, FontWeight::Bold).x,
             row.y + 26.0f, 12.0f, kRed, FontWeight::Bold);
-    } else if (fromHome) {
+    } else if (!locked && fromHome) {
       const std::string badge = "HOME YARD (NO TARIFF)";
       label(badge, row.x + row.width - 8.0f - measureText(badge, 12.0f, FontWeight::Bold).x,
             row.y + 26.0f, 12.0f, kGreen, FontWeight::Bold);
@@ -3526,6 +3822,7 @@ void App::drawShipyardPanel() {
       hovered = &vessel;
       // A click selects the class; money is only spent by the Build button in the detail
       // pane. Hover stays a preview, so the list can be browsed without laying a hull down.
+      // A locked class can still be inspected, so the player can see what the tech buys.
       if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         shipyardSelectedId_ = vessel.id;
         clickConsumed_ = true;
@@ -3644,7 +3941,7 @@ void App::drawShipyardPanel() {
   const StatCard stats[4] = {
       {"HEALTH", vessel.health, 5000.0f, kGreen},
       {"DEFENSE", vessel.defense, 100.0f, kBlue},
-      {"POWER", vessel.totalPower(), 1500.0f, kGold},
+      {"POWER", hullPower(vessel), 1500.0f, kGold},
       {"ATTACK", vessel.totalDamage(), 2000.0f, kRed},
   };
   const float statGap = 6.0f;
@@ -3707,15 +4004,21 @@ void App::drawShipyardPanel() {
     y += 18.0f;
   }
 
-  y += 4.0f;
-  label("OPERATORS", detail.x + 12.0f, y, 13.0f, kAccent, FontWeight::Bold);
-  y += 18.0f;
-  for (const std::string& line : wrapText(
-           vessel.navies.empty() ? "No recorded operator" : vessel.navies, 13.0f,
-           detail.width - 24.0f)) {
-    if (y > footerTop - 14.0f) break;
-    label(line, detail.x + 12.0f, y, 13.0f, kMuted);
-    y += 16.0f;
+  // A section heading with no room for its own body is a promise the card cannot keep: the
+  // heading used to print and every line under it was then dropped by the room check, which
+  // is what left an empty OPERATORS block in the captured frame.
+  const std::vector<std::string> operatorLines =
+      wrapText(vessel.navies.empty() ? "No recorded operator" : vessel.navies, 13.0f,
+               detail.width - 24.0f);
+  if (!operatorLines.empty() && y + 18.0f + 16.0f <= footerTop) {
+    y += 4.0f;
+    label("OPERATORS", detail.x + 12.0f, y, 13.0f, kAccent, FontWeight::Bold);
+    y += 18.0f;
+    for (const std::string& line : operatorLines) {
+      if (y > footerTop - 14.0f) break;
+      label(line, detail.x + 12.0f, y, 13.0f, kMuted);
+      y += 16.0f;
+    }
   }
 
   y += 6.0f;
@@ -3788,7 +4091,8 @@ void App::drawVoyagePanel() {
 
   const float width = static_cast<float>(GetScreenWidth());
   const float height = static_cast<float>(GetScreenHeight());
-  const Rectangle panel{14.0f, height - kBottomBar - (34.0f + 60.0f * voyages.size()), 430.0f,
+  const Rectangle panel{14.0f,
+                        chartPlotBounds().y - 8.0f - (34.0f + 60.0f * voyages.size()), 430.0f,
                         24.0f + 60.0f * voyages.size()};
   raisedPanel(panel);
   const Rectangle header{panel.x + 4.0f, panel.y + 4.0f, panel.width - 8.0f, 22.0f};
@@ -3830,108 +4134,36 @@ void App::drawVoyagePanel() {
 // unit (shift adds, a drag sweeps a box), right click sends the selection to that point, and
 // this panel is where the standing and, later, combat orders live.
 
-namespace {
+/// The Chart Plot socket: a fixed instrument in the console's bottom-left corner.
+constexpr float kChartPlotW = 226.0f;
+constexpr float kChartPlotH = 148.0f;
 
-/// One line of the action panel's armament summary: every mount of a kind pooled, with what is
-/// left in the magazines and whether the battery can actually shoot right now.
-struct ArmamentSummary {
-  Delivery delivery = Delivery::Gun;
-  const char* icon = nullptr;
-  int count = 0;
-  float ammo = 0.0f;
-  float rpm = 0.0f;  // rounds a minute the whole group can put out, mounts added up
-  int reloading = 0;
-  int empty = 0;
-  int unaffordable = 0;
-};
-
-/// The icon in data/icon that stands for a mount. The artwork is per weapon family; a mount
-/// whose name is a Harpoon flies the Harpoon, every other missile the generic anti-ship round.
-const char* weaponIconPath(const Armament& weapon) {
-  switch (deliveryFor(weapon)) {
-    case Delivery::Torpedo:
-      return "icon/anti_submarine.png";
-    case Delivery::Rocket:
-      return "icon/rocket.png";
-    case Delivery::Missile:
-      return lower(weapon.name).find("harpoon") != std::string::npos ? "icon/harpoon.png"
-                                                                   : "icon/anti_ship_missile.png";
-    case Delivery::MachineGun:
-    case Delivery::Gun:
-      return "icon/machine_gun.png";
-  }
-  return "icon/machine_gun.png";
+Rectangle App::chartPlotBounds() const {
+  // One place computes the socket, so the instrument and the mouse hit test cannot drift apart.
+  const float screenHeight = static_cast<float>(GetScreenHeight());
+  return {14.0f, screenHeight - kBottomBar - kChartPlotH - 14.0f, kChartPlotW, kChartPlotH};
 }
-
-/// Groups a hull's mounts by the kind of weapon they are, so four twin turrets read as one
-/// line ("x4 Gun") instead of four. Ammo, readiness and rate of fire are pooled the same way:
-/// the row is reloading if any of its mounts still is, dry only when a magazine is empty and
-/// its reload has already finished, and its rate is what the whole group throws in a minute.
-std::vector<ArmamentSummary> summariseArmament(const NavalUnit& unit, const NavalVessel& klass,
-                                               double money) {
-  std::vector<ArmamentSummary> rows;
-  for (size_t i = 0; i < klass.armament.size() && i < unit.mounts.size(); ++i) {
-    const Armament& weapon = klass.armament[i];
-    const MountState& mount = unit.mounts[i];
-    const Delivery delivery = deliveryFor(weapon);
-
-    ArmamentSummary* row = nullptr;
-    for (ArmamentSummary& candidate : rows) {
-      if (candidate.delivery == delivery) {
-        row = &candidate;
-        break;
-      }
-    }
-    if (row == nullptr) {
-      rows.push_back(ArmamentSummary{});
-      row = &rows.back();
-      row->delivery = delivery;
-      row->icon = weaponIconPath(weapon);
-    }
-
-    row->count += 1;
-    row->ammo += mount.ammo;
-    row->rpm += fireRateRoundsPerMinute(weapon);
-    // An empty magazine is normally a mount that is changing it, not a dry one: the game
-    // refills the mount when its reload ends. Only a mount with no magazine at all counts as
-    // empty here, so a reloading row still reads as armed rather than as out of ammunition.
-    if (mount.ammo <= 0.0f) {
-      if (mount.reload <= 0.0f) row->empty += 1;
-    } else if (!roundsAffordable(weapon, money)) {
-      row->unaffordable += 1;
-    }
-    if (mount.reload > 0.0f) row->reloading += 1;
-  }
-  return rows;
-}
-
-/// Two weapon kinds per row, and never more than three rows, so the action panel cannot grow
-/// past the space the map can spare.
-int armamentRows(int groups) {
-  return std::max(1, std::min(3, (groups + 1) / 2));
-}
-
-}  // namespace
 
 Rectangle App::navalPanelBounds() const {
-  const float height = static_cast<float>(GetScreenHeight());
   const float voyages = static_cast<float>(game_.voyages().size());
   const float voyageH = voyages == 0.0f ? 0.0f : (34.0f + 60.0f * voyages + 8.0f);
 
-  // The panel grows by one row of armament chips per pair of weapon kinds on the lead hull,
-  // so a gunboat does not reserve the height of a battleship's battery.
-  int groups = 0;
-  const NavalUnit* lead =
-      selectedNaval_.empty() ? nullptr : game_.navalUnitById(selectedNaval_.front());
-  if (lead != nullptr) {
-    const NavalVessel* klass = catalog_.navalVesselById(lead->classId);
-    if (klass != nullptr) {
-      groups = static_cast<int>(summariseArmament(*lead, *klass, game_.money()).size());
+  // The panel is sized by the boat types in the force, three to a row, up to three rows.
+  int types = 0;
+  {
+    std::vector<std::string> seen;
+    for (const int id : selectedNaval_) {
+      const NavalUnit* unit = game_.navalUnitById(id);
+      if (unit == nullptr || unit->sunk()) continue;
+      const std::string type = unit->type.empty() ? unit->className : unit->type;
+      if (std::find(seen.begin(), seen.end(), type) == seen.end()) seen.push_back(type);
     }
+    types = static_cast<int>(seen.size());
   }
-
-  const float panelHeight = 330.0f + 52.0f * static_cast<float>(armamentRows(groups));
-  return Rectangle{14.0f, height - kBottomBar - voyageH - panelHeight - 8.0f, 436.0f,
+  const int rows = std::max(1, std::min(3, (types + 2) / 3));
+  const float panelHeight = 244.0f + 32.0f * static_cast<float>(rows);
+  // The command panel stacks on top of the Chart Plot, so the left column is one console.
+  return Rectangle{14.0f, chartPlotBounds().y - 8.0f - voyageH - panelHeight - 8.0f, 436.0f,
                    panelHeight};
 }
 
@@ -4036,254 +4268,105 @@ void App::drawNavalPanel() {
   const Rectangle panel = navalPanelBounds();
   raisedPanel(panel);
   headerStrip({panel.x + 4.0f, panel.y + 4.0f, panel.width - 8.0f, 24.0f});
-  // Pooled fleet readout, ammo state and the lead ship's target. Every number is read from
-  // the live mounts, so a shot fired this frame moves the readout in the same frame.
-  const NavalUnit* lead = game_.navalUnitById(selectedNaval_.front());
-  const Fleet* leadFleet = lead != nullptr ? game_.fleetForUnit(lead->id) : nullptr;
-  const Admiral* leadAdmiral =
-      leadFleet != nullptr ? game_.admiralById(leadFleet->admiralId) : nullptr;
 
+  // Live totals and the boat-type census of the selected force. Nothing here reads the
+  // catalog's mount list: the panel is about what the force is, not its magazines.
   int shipCount = 0;
-  int subCount = 0;
-  for (const int id : selectedNaval_) {
-    const NavalUnit* u = game_.navalUnitById(id);
-    if (u == nullptr) continue;
-    std::string typeLower = u->type;
-    for (char& c : typeLower) c = static_cast<char>(std::tolower(c));
-    if (typeLower.find("submarine") != std::string::npos || typeLower.find("sub") != std::string::npos) {
-      ++subCount;
-    } else {
-      ++shipCount;
-    }
-  }
-  std::string forceCount;
-  if (subCount > 0 && shipCount == 0) {
-    forceCount = std::to_string(subCount) + (subCount == 1 ? " SUBMARINE" : " SUBMARINES");
-  } else if (subCount > 0 && shipCount > 0) {
-    forceCount = std::to_string(shipCount) + " SHIPS, " + std::to_string(subCount) + " SUBS";
-  } else {
-    forceCount = std::to_string(shipCount) + (shipCount == 1 ? " SHIP" : " SHIPS");
-  }
-
-  const std::string panelTitle =
-      (leadFleet != nullptr ? leadFleet->name : std::string("NAVAL FORCE")) + "  -  " + forceCount;
-  labelOutlined(trimTo(panelTitle, 40), panel.x + 14.0f, panel.y + 6.0f, 15.0f, kText);
-  if (leadAdmiral != nullptr) {
-    drawAdmiralPortrait(*leadAdmiral, {panel.x + panel.width - 56.0f, panel.y + 30.0f, 42.0f,
-                                       42.0f});
-  }
   float fleetHealth = 0.0f;
   float fleetMaxHealth = 0.0f;
   float fleetPower = 0.0f;
-  float ammo = 0.0f;
-  float ammoCapacity = 0.0f;
-  float nextReload = 0.0f;
-  int reloading = 0;
-  int mounts = 0;
+  struct ForceType {
+    std::string name;
+    NavalModelKind kind;
+    int count;
+  };
+  std::vector<ForceType> types;
+  const NavalUnit* lead = game_.navalUnitById(selectedNaval_.front());
   for (const int id : selectedNaval_) {
     const NavalUnit* unit = game_.navalUnitById(id);
-    if (unit == nullptr) continue;
+    if (unit == nullptr || unit->sunk()) continue;
+    ++shipCount;
     fleetHealth += unit->health;
     fleetMaxHealth += unit->maxHealth;
     const NavalVessel* klass = catalog_.navalVesselById(unit->classId);
-    if (klass == nullptr) continue;
-    fleetPower += klass->totalPower();
-    for (size_t i = 0; i < unit->mounts.size(); ++i) {
-      ammo += unit->mounts[i].ammo;
-      mounts += 1;
-      if (i < klass->armament.size()) {
-        ammoCapacity += std::max(0.0f, klass->armament[i].ammo);
-      }
-      if (unit->mounts[i].reload > 0.0f) {
-        ++reloading;
-        if (nextReload == 0.0f || unit->mounts[i].reload < nextReload) {
-          nextReload = unit->mounts[i].reload;
-        }
-      }
-    }
-  }
-
-  const BotBoat* leadTarget =
-      lead != nullptr && lead->targetBoatId != 0 ? game_.botBoatById(lead->targetBoatId) : nullptr;
-  if (lead != nullptr) {
-    const NavalVessel* leadClass = catalog_.navalVesselById(lead->classId);
-    label(trimTo(lead->className, leadAdmiral != nullptr ? 30 : 36), panel.x + 14.0f,
-          panel.y + 32.0f, 16.0f, kAccent, FontWeight::SemiBold);
-    std::string state = lead->moving() ? "under way" : "holding station";
-    if (leadTarget != nullptr && !leadTarget->sunk()) state += "  -  engaging " + leadTarget->name;
-
-    const char* const kCompassDirs[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-    int compassIdx = static_cast<int>(std::floor((lead->headingDeg + 22.5) / 45.0)) % 8;
-    if (compassIdx < 0) compassIdx += 8;
-    const std::string navInfo = "HDG " + std::to_string(static_cast<int>(lead->headingDeg)) + "° " + kCompassDirs[compassIdx] +
-                                " · SPD " + (lead->moving() ? (leadClass != nullptr && !leadClass->maxSpeed.empty() ? leadClass->maxSpeed : "30 kts") : "0 kts");
-
-    label(trimTo(lead->type.empty() ? "naval vessel" : lead->type, 20) + "  -  " + state + "  (" + navInfo + ")",
-          panel.x + 14.0f, panel.y + 51.0f, 13.0f, lead->moving() ? kGold : kMuted);
-  }
-  if (leadFleet != nullptr) {
-    const std::string flagLine =
-        leadAdmiral != nullptr
-            ? leadFleet->name + "   ADM " + trimTo(leadAdmiral->fullName(), 24) + "   " +
-                  admiralBuffLabel(leadAdmiral->buffKind()) + " +" +
-                  std::to_string(static_cast<int>(leadAdmiral->bonus() * 100.0f)) + "%"
-            : leadFleet->name + "   no admiral embarked";
-    label(trimTo(flagLine, 56), panel.x + 14.0f, panel.y + 69.0f, 12.0f,
-          leadAdmiral != nullptr ? kGold : kMuted, FontWeight::SemiBold);
-  }
-
-  const float readoutY = panel.y + 88.0f;
-  label("FORCE  " + forceCount, panel.x + 14.0f, readoutY,
-        12.0f, kMuted, FontWeight::SemiBold);
-  const std::string hpText = "HP " + number(fleetHealth);
-  label(hpText, panel.x + 196.0f, readoutY, 12.0f, kGreen, FontWeight::Bold);
-  const std::string pwrText = "PWR " + number(fleetPower);
-  label(pwrText, panel.x + panel.width - 14.0f - measureText(pwrText, 13.0f, FontWeight::Bold).x,
-        readoutY, 13.0f, kGold, FontWeight::Bold);
-  compartmentBoard({panel.x + 14.0f, readoutY + 18.0f, panel.width - 28.0f, 8.0f},
-                   fleetMaxHealth > 0.0f ? fleetHealth / fleetMaxHealth : 0.0f);
-
-  // Ammo is the rounds left in the current magazines. A fleet that is changing magazines says
-  // so; because every mount reloads itself, it is never permanently out of ammunition.
-  const float ordnanceY = panel.y + 118.0f;
-  std::string ordnance;
-  Color ordnanceColor = kGreen;
-  if (mounts == 0) {
-    ordnance = "NO ARMAMENT FITTED";
-    ordnanceColor = kMuted;
-  } else if (ammo <= 0.0f) {
-    ordnance = reloading > 0 ? "RELOADING – " + twoDecimals(nextReload) + "s" : "ALL MAGAZINES EMPTY";
-    ordnanceColor = reloading > 0 ? kGold : kRed;
-  } else {
-    ordnance = "MAGAZINES " + number(ammo) + " / " + number(ammoCapacity);
-    if (ammoCapacity > 0.0f && ammo / ammoCapacity < 0.2f) ordnanceColor = kRed;
-  }
-  label(ordnance, panel.x + 14.0f, ordnanceY, 13.0f, ordnanceColor, FontWeight::Bold);
-  const std::string reloadText =
-      reloading > 0 ? std::to_string(reloading) + " RELOADING  " + twoDecimals(nextReload) + "s"
-                    : "GUNS READY";
-  label(reloadText, panel.x + panel.width - 14.0f -
-                        measureText(reloadText, 13.0f, FontWeight::Bold).x,
-        ordnanceY, 13.0f, reloading > 0 ? kGold : kGreen, FontWeight::Bold);
-
-  // Armament summary: what the lead hull is actually carrying, pooled by kind so a battery of
-  // four twin turrets reads as one line instead of four. The chips read the live mounts, so a
-  // round fired this frame moves the numbers in the same frame, and a mount the treasury
-  // cannot pay for says NO FUNDS instead of leaving the player wondering why the ship is
-  // silent.
-  std::vector<ArmamentSummary> battery;
-  if (lead != nullptr) {
-    const NavalVessel* leadClass = catalog_.navalVesselById(lead->classId);
-    if (leadClass != nullptr) battery = summariseArmament(*lead, *leadClass, game_.money());
-  }
-
-  const float armamentY = panel.y + 132.0f;
-  label(selectedNaval_.size() > 1 ? "ARMAMENT  -  LEAD SHIP" : "ARMAMENT", panel.x + 14.0f,
-        armamentY, 14.0f, kMuted, FontWeight::Bold);
-  if (lead != nullptr && !lead->mounts.empty()) {
-    const std::string fitted = std::to_string(lead->mounts.size()) + " MOUNTS";
-    label(fitted, panel.x + panel.width - 14.0f - measureText(fitted, 13.0f, FontWeight::Bold).x,
-          armamentY, 13.0f, kSteel, FontWeight::Bold);
-  }
-
-  for (size_t i = 0; i < battery.size() && i < 6; ++i) {
-    const ArmamentSummary& row = battery[i];
-    const Rectangle chip{panel.x + 14.0f + 204.0f * static_cast<float>(i % 2),
-                         armamentY + 22.0f + 52.0f * static_cast<float>(i / 2), 200.0f, 48.0f};
-    sunkenPanel(chip);
-
-    // A round fired by this battery lights the chip for a moment, fading back to the recessed
-    // metal. Only the lead hull's mounts are shown, so another ship's gun must not light it.
-    const int deliveryIndex = static_cast<int>(row.delivery);
-    if (lead != nullptr && deliveryIndex >= 0 && deliveryIndex < kDeliveryKinds &&
-        armamentFlash_[deliveryIndex].unitId == lead->id &&
-        nowMs_ < armamentFlash_[deliveryIndex].untilMs) {
-      const float remaining = static_cast<float>(
-          (armamentFlash_[deliveryIndex].untilMs - nowMs_) / kArmamentFlashMs);
-      DrawRectangleRec(chip, Fade(ui::pal::BrassHi, (25.0f + 55.0f * remaining) / 255.0f));
-      DrawRectangleLinesEx(chip, 1.0f, kAccent);
-    }
-
-    // A lighter well behind the icon, so the dark artwork of a machine gun reads against the
-    // dark chip instead of blending into it.
-    const Rectangle iconWell{chip.x + 4.0f, chip.y + 4.0f, 50.0f, 40.0f};
-    ui::fillChamfered(iconWell, 3.0f, ui::pal::Plate);
-    const Texture2D* icon = row.icon != nullptr ? cachedPhoto(row.icon) : nullptr;
-    if (icon != nullptr) {
-      // Fit the artwork inside the well instead of stretching it: the icons are not all the
-      // same shape, and a squashed missile reads as a bug. The well is deliberately larger
-      // than the old chip icon: these are the readouts that tell a captain what is firing.
-      const float scale = std::min(46.0f / static_cast<float>(icon->width),
-                                   38.0f / static_cast<float>(icon->height));
-      const float width = static_cast<float>(icon->width) * scale;
-      const float height = static_cast<float>(icon->height) * scale;
-      DrawTexturePro(*icon,
-                     {0.0f, 0.0f, static_cast<float>(icon->width),
-                      static_cast<float>(icon->height)},
-                     {iconWell.x + (iconWell.width - width) * 0.5f,
-                      iconWell.y + (iconWell.height - height) * 0.5f, width, height},
-                     {0.0f, 0.0f}, 0.0f, WHITE);
-    }
-    // The chip names the group and its pooled cadence, so two hulls with the same icon can be
-    // compared at a glance: a 30 mm gunboat and a 5-inch destroyer both read "Gun", but one
-    // carries "112rpm" underneath and the other "12rpm".
-    label("x" + std::to_string(row.count) + " " + deliveryName(row.delivery),
-          chip.x + 60.0f, chip.y + 6.0f, 15.0f, kText, FontWeight::Bold);
-    const std::string cadence =
-        std::to_string(static_cast<int>(std::lround(row.rpm))) + " rpm";
-    label(cadence, chip.x + 60.0f, chip.y + 27.0f, 13.0f, kMuted, FontWeight::SemiBold);
-
-    std::string state;
-    Color stateColor = kGreen;
-    if (row.empty == row.count) {
-      state = "EMPTY";
-      stateColor = kRed;
-    } else if (row.empty + row.unaffordable == row.count) {
-      state = "NO FUNDS";
-      stateColor = kRed;
-    } else if (row.reloading == row.count) {
-      state = "RELOADING";
-      stateColor = kGold;
+    if (klass != nullptr) fleetPower += hullPower(*klass);
+    const std::string name = unit->type.empty() ? unit->className : unit->type;
+    auto found = std::find_if(types.begin(), types.end(),
+                              [&](const ForceType& entry) { return entry.name == name; });
+    if (found == types.end()) {
+      types.push_back({name, unit->kind, 1});
     } else {
-      state = number(row.ammo);
-      stateColor = row.reloading > 0 ? kGold : kGreen;
-    }
-    label(state, chip.x + chip.width - 6.0f - measureText(state, 14.0f, FontWeight::Bold).x,
-          chip.y + 8.0f, 14.0f, stateColor, FontWeight::Bold);
-
-    // A readiness rule along the foot of the chip: the whole bar is the battery, the lit part
-    // is what can shoot now. An all-reloading row is dark with an amber number, so the chip
-    // never reads as "nothing fitted". It is the same bar language as the health and
-    // ammunition readouts above, at chip scale.
-    const float ready =
-        static_cast<float>(row.count - row.reloading - row.empty) / static_cast<float>(row.count);
-    const Rectangle rule{chip.x + 1.0f, chip.y + chip.height - 4.0f, chip.width - 2.0f, 3.0f};
-    DrawRectangle(static_cast<int>(rule.x), static_cast<int>(rule.y),
-                    static_cast<int>(rule.width), 3, ui::pal::Well);
-
-    if (ready > 0.0f) {
-      DrawRectangle(static_cast<int>(rule.x), static_cast<int>(rule.y),
-                    static_cast<int>(rule.width * std::min(1.0f, ready)), 3, stateColor);
+      found->count += 1;
     }
   }
+  std::stable_sort(types.begin(), types.end(),
+                   [](const ForceType& a, const ForceType& b) { return a.count > b.count; });
 
-  // Standing orders. Steering and target selection are on the map (right click); these cover
-  // the rest. The panel's height is the armament rows plus this fixed block, so the buttons
-  // stay under the chips however many weapon kinds the lead hull carries.
-  const float rowY =
-      armamentY + 22.0f + 52.0f * static_cast<float>(armamentRows(static_cast<int>(battery.size()))) + 5.0f;
+  const Fleet* leadFleet = lead != nullptr ? game_.fleetForUnit(lead->id) : nullptr;
+  const std::string titleText =
+      leadFleet != nullptr ? leadFleet->name : std::string("NAVAL FORCE");
+  labelOutlined(trimTo(titleText, 24), panel.x + 14.0f, panel.y + 6.0f, 16.0f, kText);
+  const std::string countText =
+      std::to_string(shipCount) + (shipCount == 1 ? " BOAT" : " BOATS");
+  label(countText,
+        panel.x + panel.width - 14.0f - measureText(countText, 13.0f, FontWeight::Bold).x,
+        panel.y + 8.0f, 13.0f, kGold, FontWeight::Bold);
 
+  // --- The force, one tile per boat type ------------------------------------
+  // Starcraft's grid rule, applied to a squadron: a tile per type, its hull and how many of
+  // them are in the selection. No ship names, no stat rows, no mounts.
+  const float gridY = panel.y + 36.0f;
+  const int columns = 3;
+  const float gap = 4.0f;
+  const float tileW =
+      (panel.width - 28.0f - gap * static_cast<float>(columns - 1)) / columns;
+  const float tileH = 26.0f;
+  for (size_t i = 0; i < types.size() && i < 9; ++i) {
+    const int col = static_cast<int>(i) % columns;
+    const int row = static_cast<int>(i) / columns;
+    const Rectangle tile{panel.x + 14.0f + static_cast<float>(col) * (tileW + gap),
+                         gridY + static_cast<float>(row) * 32.0f, tileW, tileH};
+    ui::well(tile);
+    if (naval_.ready(types[i].kind)) {
+      naval_.drawHull(types[i].kind, 0.0, {tile.x + 13.0f, tile.y + 13.0f}, 15.0f, WHITE);
+    }
+    label(trimTo(types[i].name, 12), tile.x + 27.0f, tile.y + 1.0f, 10.0f, kText,
+          FontWeight::SemiBold);
+    label("x" + std::to_string(types[i].count), tile.x + 27.0f, tile.y + 11.0f, 12.0f, kGold,
+          FontWeight::Bold);
+  }
+  const int gridRows = std::max(1, std::min(3, (static_cast<int>(types.size()) + 2) / 3));
+
+  // --- Pooled hull and power ------------------------------------------------
+  const float hpY = gridY + static_cast<float>(gridRows) * 32.0f + 6.0f;
+  drawIconByName("stat_health", {panel.x + 14.0f, hpY, 14.0f, 14.0f}, kGreen);
+  label(number(fleetHealth), panel.x + 32.0f, hpY, 14.0f, kGreen, FontWeight::Bold);
+  const std::string pwrText = number(fleetPower);
+  const float pwrW = measureText(pwrText, 14.0f, FontWeight::Bold).x;
+  label(pwrText, panel.x + panel.width - 14.0f - pwrW, hpY, 14.0f, kGold, FontWeight::Bold);
+  drawIconByName("stat_power",
+                 {panel.x + panel.width - 18.0f - pwrW - 16.0f, hpY, 14.0f, 14.0f}, kGold);
+  compartmentBoard({panel.x + 14.0f, hpY + 17.0f, panel.width - 28.0f, 8.0f},
+                   fleetMaxHealth > 0.0f ? fleetHealth / fleetMaxHealth : 0.0f, 12);
+
+  // --- One compact command row ---------------------------------------------
+  // Hold, Return and Engage are the whole standing-order vocabulary: the old Hold/Free/Hunt
+  // stance strip is gone, and hunt lives on inside Engage.
+  const float rowY = hpY + 34.0f;
   const Rectangle holdBounds{panel.x + 14.0f, rowY, 118.0f, 28.0f};
   if (CheckCollisionPointRec(GetMousePosition(), holdBounds)) {
-    setTooltip(GetMousePosition(), "Stop all propulsion and hold current station coordinates.", "ORDER: HOLD (H)");
+    setTooltip(GetMousePosition(), "Stop all propulsion and hold current station coordinates.",
+               "ORDER: HOLD (H)");
   }
   if (button(holdBounds, "H  Hold", true)) {
     for (const int id : selectedNaval_) game_.stopNavalUnit(id);
     showToast("Bridge: holding station.");
   }
-  const Rectangle returnBounds{panel.x + 140.0f, rowY, 128.0f, 28.0f};
+  const Rectangle returnBounds{panel.x + 138.0f, rowY, 128.0f, 28.0f};
   if (CheckCollisionPointRec(GetMousePosition(), returnBounds)) {
-    setTooltip(GetMousePosition(), "Steer for home port to reload magazines and undertake hull repairs.", "ORDER: RETURN (R)");
+    setTooltip(GetMousePosition(),
+               "Steer for home port to reload magazines and undertake hull repairs.",
+               "ORDER: RETURN (R)");
   }
   if (button(returnBounds, "R  Return", true)) {
     int ordered = 0;
@@ -4295,9 +4378,10 @@ void App::drawNavalPanel() {
     showToast(ordered > 0 ? "Returning to port to rearm." : "No home port to return to.",
               ordered > 0 ? kToastInfo : kToastWarn);
   }
-  const Rectangle engageBounds{panel.x + 276.0f, rowY, 146.0f, 28.0f};
+  const Rectangle engageBounds{panel.x + 272.0f, rowY, 146.0f, 28.0f};
   if (CheckCollisionPointRec(GetMousePosition(), engageBounds)) {
-    setTooltip(GetMousePosition(), "Close with and engage nearest detected hostile vessels.", "ORDER: ENGAGE (E)");
+    setTooltip(GetMousePosition(), "Close with and engage nearest detected hostile vessels.",
+               "ORDER: ENGAGE (E)");
   }
   if (button(engageBounds, "E  Engage", true)) {
     int ordered = 0;
@@ -4308,9 +4392,32 @@ void App::drawNavalPanel() {
               ordered > 0 ? kToastGood : kToastWarn);
   }
 
-  // Fire control: which categories of mount the selection may open up with. The game keeps
-  // the order as a bit set, so these read the order the whole selection shares and set it on
-  // every selected ship. A mixed selection highlights none until one is picked.
+  // --- Fire control: one compact submenu -----------------------------------
+  const unsigned kOrders[4] = {kFireLight, kFireMedium, kFireHeavy, kFireAuto};
+  const char* const kOrderNames[4] = {"LIGHT", "MEDIUM", "HEAVY", "AUTO"};
+  const char* const kOrderKeys[4] = {"Z", "X", "C", "V"};
+  // The artwork of the weapons themselves - a machine gun, a harpoon launcher, a ship-killer
+  // missile and the full broadside - never a generic stat icon.
+  const char* const kOrderIcons[4] = {"machine_gun", "harpoon", "anti_ship_missile",
+                                      "warship"};
+  const char* const kOrderTips[4] = {
+      "Open up with light-caliber guns and machine guns (Z).",
+      "Open up with medium artillery and autocannons (X).",
+      "Open up with heavy missiles, rockets and torpedoes (C).",
+      "Every available battery fires on targets in range (V).",
+  };
+  bool present[4] = {false, false, false, false};
+  for (const int id : selectedNaval_) {
+    const NavalUnit* unit = game_.navalUnitById(id);
+    if (unit == nullptr) continue;
+    const NavalVessel* klass = catalog_.navalVesselById(unit->classId);
+    if (klass == nullptr) continue;
+    for (const Armament& weapon : klass->armament) {
+      present[static_cast<int>(weapon.category)] = true;
+    }
+  }
+  present[3] = present[0] || present[1] || present[2];
+
   bool haveOrder = false;
   bool mixedOrder = false;
   unsigned order = 0;
@@ -4325,63 +4432,48 @@ void App::drawNavalPanel() {
     }
   }
 
-  sectionTitle("FIRE CONTROL", panel.x + 14.0f, rowY + 34.0f, panel.width * 0.5f);
-
-  const unsigned kOrders[4] = {kFireLight, kFireMedium, kFireHeavy, kFireAuto};
-  const char* const kOrderNames[4] = {"Light", "Medium", "Heavy", "Auto"};
-  const std::string kOrderLabels[4] = {"1  LIGHT", "2  MEDIUM", "3  HEAVY", "4  AUTO"};
-  const char* const kOrderLabelPtrs[4] = {kOrderLabels[0].c_str(), kOrderLabels[1].c_str(),
-                                          kOrderLabels[2].c_str(), kOrderLabels[3].c_str()};
-  const char* const kOrderTips[4] = {
-      "Open up with light-caliber guns and machine guns.",
-      "Open up with medium artillery and autocannons.",
-      "Open up with heavy missiles, rockets and torpedoes.",
-      "All available batteries fire at will on targets in range."};
-  const float attackY = rowY + 50.0f;
-  bool batteryPresent[4] = {false, false, false, false};
+  sectionTitle("FIRE CONTROL", panel.x + 14.0f, rowY + 36.0f, panel.width * 0.5f);
+  const float fireY = rowY + 54.0f;
+  const float fireTileW = (panel.width - 28.0f - gap * 3.0f) / 4.0f;
   for (int i = 0; i < 4; ++i) {
-    batteryPresent[i] =
-        std::any_of(battery.begin(), battery.end(), [&](const ArmamentSummary& weapon) {
-          return ((weapon.delivery == Delivery::Gun || weapon.delivery == Delivery::MachineGun) &&
-                  (i == 0 || i == 1 || i == 3)) ||
-                 ((weapon.delivery == Delivery::Rocket || weapon.delivery == Delivery::Missile ||
-                   weapon.delivery == Delivery::Torpedo) && i == 2);
-         });
-  }
-  // One command bar instead of four separate buttons: the brass marker glides to the hovered
-  // (or armed) segment, and a segment without a compatible mount stays inert.
-  const Rectangle fireControl{panel.x + 14.0f, attackY, 408.0f, 28.0f};
-  for (int i = 0; i < 4; ++i) {
-    const Rectangle segment{fireControl.x + fireControl.width * 0.25f * i, fireControl.y,
-                            fireControl.width * 0.25f, fireControl.height};
-    if (CheckCollisionPointRec(GetMousePosition(), segment)) {
+    const Rectangle tile{panel.x + 14.0f + static_cast<float>(i) * (fireTileW + gap), fireY,
+                         fireTileW, 48.0f};
+    const bool armed = present[i];
+    const bool active = haveOrder && !mixedOrder && order == kOrders[i];
+    ui::fillChamfered(tile, 3.0f, active ? ui::pal::SelectedRow : ui::pal::Well);
+    ui::outlineChamfered(tile, 3.0f, active ? ui::pal::BrassHi : ui::pal::PlateLo);
+    drawIconByName(kOrderIcons[i], {tile.x + 3.0f, tile.y + 4.0f, 24.0f, 24.0f},
+                   armed ? WHITE : ui::pal::PlateHi);
+    label(kOrderKeys[i], tile.x + tile.width - 12.0f, tile.y + 2.0f, 11.0f,
+          armed ? ui::pal::BrassHi : ui::pal::PlateHi, FontWeight::Bold);
+    label(kOrderNames[i], tile.x + 31.0f, tile.y + 4.0f, 11.0f, armed ? kText : kMuted,
+          FontWeight::Bold);
+    if (!armed) {
+      label(i == 2 ? "NO HEAVY" : (i == 1 ? "NO MEDIUM" : "NO LIGHT"), tile.x + 31.0f,
+            tile.y + 19.0f, 10.0f, kRed, FontWeight::SemiBold);
+    } else if (active) {
+      label("ACTIVE", tile.x + 31.0f, tile.y + 19.0f, 10.0f, kGold, FontWeight::SemiBold);
+    }
+    if (CheckCollisionPointRec(GetMousePosition(), tile)) {
       std::string tip = kOrderTips[i];
-      if (!batteryPresent[i]) {
-        tip += " No compatible weapon is fitted on the selected force.";
-      }
+      if (!armed) tip += " No compatible weapon is fitted on the selected force.";
       setTooltip(GetMousePosition(), tip, std::string("FIRE CONTROL: ") + kOrderNames[i]);
     }
-  }
-  const int activeOrder = haveOrder && !mixedOrder ? [&] {
-    for (int i = 0; i < 4; ++i) {
-      if (order == kOrders[i]) return i;
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !clickConsumed_ &&
+        CheckCollisionPointRec(GetMousePosition(), tile)) {
+      if (armed) {
+        game_.setFireOrder(selectedNaval_, kOrders[i]);
+        showToast(std::string("Fire control: ") + kOrderNames[i] + " batteries.", kToastInfo);
+      } else {
+        showToast(std::string("No ") + kOrderNames[i] + " weapon fitted on the selection.",
+                  kToastWarn);
+      }
+      clickConsumed_ = true;
     }
-    return -1;
-  }() : -1;
-  const int chosen =
-      segmented(fireControl, kOrderLabelPtrs, 4, activeOrder, kSaltFireControl, batteryPresent);
-  if (chosen >= 0) {
-    game_.setFireOrder(selectedNaval_, kOrders[chosen]);
-    showToast(std::string("Fire control: ") + kOrderNames[chosen] + " batteries.", kToastInfo);
-    order = kOrders[chosen];
-    haveOrder = true;
-    mixedOrder = false;
   }
 
-  // Repair. A hull only patches up alongside one of the player's own quays, so the button is
-  // dark until a selected ship is both damaged and in dock. The game spreads the work over a
-  // few steps of its own, and the map's medical cross shows which hulls still need the yard.
-  const float healY = attackY + 36.0f;
+  // --- Damage control -------------------------------------------------------
+  const float healY = fireY + 58.0f;
   bool canHeal = false;
   for (const int id : selectedNaval_) {
     if (game_.canHealShip(id)) {
@@ -4391,7 +4483,10 @@ void App::drawNavalPanel() {
   }
   const Rectangle healBounds{panel.x + 14.0f, healY, 146.0f, 26.0f};
   if (CheckCollisionPointRec(GetMousePosition(), healBounds)) {
-    setTooltip(GetMousePosition(), canHeal ? "Dispatch dockyard crews to patch damaged hull." : "Selected hulls must be berthed at a friendly owned port to repair.", "DAMAGE CONTROL: REPAIR (T)");
+    setTooltip(GetMousePosition(),
+               canHeal ? "Dispatch dockyard crews to patch damaged hull."
+                       : "Selected hulls must be berthed at a friendly owned port to repair.",
+               "DAMAGE CONTROL: REPAIR (T)");
   }
   if (button(healBounds, "T  Repair", canHeal)) {
     int started = 0;
@@ -4404,8 +4499,6 @@ void App::drawNavalPanel() {
               started > 0 ? kToastGood : (error.empty() ? kToastWarn : kToastAlarm));
   }
 
-  // A shrunken command primer sits under the buttons so a new commander always has the card
-  // they need without opening the manual.
   const Rectangle primerRow{panel.x + 14.0f, healY + 34.0f, panel.width - 28.0f, 18.0f};
   label("Right-click", primerRow.x, primerRow.y, 11.0f, ui::pal::TextDim, FontWeight::Bold);
   float hintX = primerRow.x + measureText("Right-click", 11.0f, FontWeight::Bold).x + 4.0f;
@@ -4421,103 +4514,58 @@ void App::drawNavalPanel() {
 }
 
 void App::drawRadarScope() {
-  const Rectangle viewport = map_.viewport();
-  // Keep the overview in a fixed cockpit position; when a force is selected the command
-  // panel lives below, leaving this upper-left instrument clear and predictable.
-  const Rectangle scope{viewport.x + 14.0f, viewport.y + 14.0f, 226.0f, 148.0f};
+  // The overview sits in the console's bottom-left socket; the command panels stack above it.
+  const Rectangle scope = chartPlotBounds();
   ui::plate(scope);
   const Rectangle screen{scope.x + 6.0f, scope.y + 6.0f, scope.width - 12.0f, scope.height - 28.0f};
   ui::fillChamfered(screen, 4.0f, ui::pal::RadarBg);
-  ui::brassFrame(screen, 2.0f);
+  ui::plateFrame(screen, 2.0f);
 
-  // A global equirectangular overview: contacts, coastline and click-to-jump all share one
-  // projection. The brass viewport frame marks the part visible on the main chart.
+  // A global equirectangular overview: the coastline and click-to-jump share one projection.
   auto point = [&](const Vector2& geo) {
     return map_.radarProject({geo.y, geo.x}, screen);
   };
 
   BeginScissorMode(static_cast<int>(screen.x + 1.0f), static_cast<int>(screen.y + 1.0f),
                    static_cast<int>(screen.width - 2.0f), static_cast<int>(screen.height - 2.0f));
-  const auto& rings = map_.coastRingsForRadar();
-  for (const std::vector<Vector2>& ring : rings) {
-    if (ring.size() < 2) continue;
-    for (size_t i = 1; i < ring.size(); ++i) {
-      const Vector2 a = point(ring[i - 1]);
-      const Vector2 b = point(ring[i]);
-      if (std::hypot(b.x - a.x, b.y - a.y) < 45.0f)
-        DrawLineV(a, b, ui::pal::RadarCoast);
-    }
-  }
 
-  // No beam sweeps the plot any more: the instrument is a map, and its only moving part is
-  // the alarm. What the plot keeps is the ability to say, right on the contact, that a
-  // harbour or a hull is under fire.
-  std::string attackedPortName;
-  for (const Port& port : catalog_.ports()) {
-    if (!port.hasPosition()) continue;
-    const Vector2 p = point({static_cast<float>(port.position.lng), static_cast<float>(port.position.lat)});
-    if (p.x < screen.x || p.x > screen.x + screen.width || p.y < screen.y || p.y > screen.y + screen.height) continue;
-    const bool owned = game_.portOwned(port.id);
-    const bool rival = game_.factionOwningPort(port.id) >= 0;
-    const float r = owned || rival || game_.portContested(port.id) ? 2.0f : 1.0f;
-    DrawCircleV(p, r, owned ? ui::pal::RadarPlayer :
-                             (rival ? ui::pal::RadarRival : ui::pal::PaperHi));
-    // A harbour being bombarded is ringed and named below, so the alarm sits on the contact
-    // the player has to defend rather than only in a corner of the screen.
-    const auto fired = portUnderFireUntilMs_.find(port.id);
-    if (owned && fired != portUnderFireUntilMs_.end() && nowMs_ < fired->second) {
-      const float pulse = anim::breathe(nowMs_, 900.0, 0.35f, 1.0f);
-      DrawCircleLinesV(p, 4.0f + 4.0f * pulse, Fade(ui::pal::Alarm, 0.45f + 0.55f * pulse));
-      if (attackedPortName.empty()) attackedPortName = port.name;
+  // Only the continent shapes: every land triangle is filled in one batch, then the lakes are
+  // filled back in the water colour to restore the holes. No coast strokes, contacts, viewport
+  // box or alarm copy - the inset is a locator, not a second tactical display.
+  auto fillTriangles = [&](const std::vector<Vector2>& triangles, Color color) {
+    if (triangles.empty()) return;
+    rlBegin(RL_TRIANGLES);
+    rlColor4ub(color.r, color.g, color.b, color.a);
+    for (size_t index = 0; index + 2 < triangles.size(); index += 3) {
+      const Vector2& a = triangles[index];
+      const Vector2& b = triangles[index + 1];
+      const Vector2& c = triangles[index + 2];
+      const double centroid = (a.x + b.x + c.x) / 3.0;
+      const double shift = std::round(-centroid / 360.0) * 360.0;
+      const Vector2 sa = point({a.x + static_cast<float>(shift), a.y});
+      const Vector2 sb = point({b.x + static_cast<float>(shift), b.y});
+      const Vector2 sc = point({c.x + static_cast<float>(shift), c.y});
+      // Grow each triangle a hair around its own centre. The country outlines are separate
+      // polygons, so unfilled anti-aliased edges otherwise leave a mesh of national borders
+      // across the inset; a 3% overlap closes those seams and leaves one continent silhouette.
+      const Vector2 mid{(sa.x + sb.x + sc.x) / 3.0f, (sa.y + sb.y + sc.y) / 3.0f};
+      auto grow = [&](const Vector2& v) {
+        return Vector2{mid.x + (v.x - mid.x) * 1.03f, mid.y + (v.y - mid.y) * 1.03f};
+      };
+      const Vector2 ga = grow(sa);
+      const Vector2 gb = grow(sb);
+      const Vector2 gc = grow(sc);
+      rlVertex2f(ga.x, ga.y);
+      rlVertex2f(gb.x, gb.y);
+      rlVertex2f(gc.x, gc.y);
     }
-  }
-  for (const NavalUnit& unit : game_.navalUnits()) {
-    if (unit.sunk()) continue;
-    const Vector2 p = point({static_cast<float>(unit.position.lng), static_cast<float>(unit.position.lat)});
-    DrawRectangleRec({p.x - 1.5f, p.y - 1.5f, 3.0f, 3.0f}, ui::pal::Player);
-    if (nowMs_ < hullUnderFireUntilMs_) {
-      const float pulse = anim::breathe(nowMs_, 900.0, 0.35f, 1.0f);
-      DrawCircleLinesV(p, 3.5f + 3.0f * pulse, Fade(ui::pal::Alarm, 0.5f + 0.5f * pulse));
-    }
-  }
-  for (const BotBoat& boat : game_.botBoats()) {
-    if (boat.sunk()) continue;
-    const Vector2 p = point({static_cast<float>(boat.position.lng), static_cast<float>(boat.position.lat)});
-    DrawTriangle({p.x, p.y - 2.0f}, {p.x + 2.0f, p.y + 2.0f}, {p.x - 2.0f, p.y + 2.0f},
-                 ui::pal::RadarRival);
-  }
-
-  const Rectangle viewBox = map_.radarViewport(screen);
-  auto outlineWrapped = [&](Rectangle box) {
-    DrawRectangleLinesEx(box, 1.0f, ui::pal::BrassHi);
-    if (box.x < screen.x) {
-      DrawRectangleLinesEx({box.x + screen.width, box.y, box.width, box.height}, 1.0f,
-                           ui::pal::BrassHi);
-    } else if (box.x + box.width > screen.x + screen.width) {
-      DrawRectangleLinesEx({box.x - screen.width, box.y, box.width, box.height}, 1.0f,
-                           ui::pal::BrassHi);
-    }
+    rlEnd();
   };
-  outlineWrapped(viewBox);
-  // The global map repeats horizontally, so show the outline for any visible world copy too.
-  const float copyX = viewBox.x + (map_.center().lng < 0.0 ? screen.width : -screen.width);
-  if (copyX < screen.x + screen.width && copyX + viewBox.width > screen.x) {
-    outlineWrapped({copyX, viewBox.y, viewBox.width, viewBox.height});
-  }
+
+  fillTriangles(map_.landTrianglesForRadar(), ui::pal::RadarCoast);
+  fillTriangles(map_.lakeTrianglesForRadar(), ui::pal::RadarBg);
+
   EndScissorMode();
-  label("CHART PLOT", scope.x + 9.0f, scope.y + scope.height - 20.0f, 13.0f,
-        ui::pal::BrassHi, FontWeight::Bold);
-  // The alarm readout: what is being shot at, printed right under the plot. It is the only
-  // red on the instrument, so a glance at this corner says whether the fleet is engaged.
-  const std::string alarmText =
-      !attackedPortName.empty() ? "ATTACK  " + trimTo(attackedPortName, 14)
-                                : (nowMs_ < hullUnderFireUntilMs_ ? std::string("FLEET UNDER FIRE")
-                                                                  : std::string());
-  if (!alarmText.empty()) {
-    label(alarmText,
-          scope.x + scope.width - 8.0f - measureText(alarmText, 12.0f, FontWeight::Bold).x,
-          scope.y + scope.height - 20.0f, 12.0f, ui::pal::Alarm, FontWeight::Bold);
-  }
 
   if (mapInputAvailable_ && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
       CheckCollisionPointRec(GetMousePosition(), screen)) {
@@ -4526,44 +4574,9 @@ void App::drawRadarScope() {
   }
 }
 
-void App::drawReachRing(const LatLng& at, float reachKm) const {
-  if (reachKm <= 0.0f) return;
-  const float radius = reachRadiusPixels(map_, reachKm);
-  if (radius < 2.0f) return;
-
-  const Rectangle viewport = map_.viewport();
-  const Vector2 center = map_.project(at);
-  // Enough of a corner to keep a basin-sized reach round; raylib's own circle helpers are
-  // fixed at 36 segments, which reads as a polygon once the ring is a few hundred pixels wide.
-  const int segments = std::clamp(static_cast<int>(radius * 0.5f), 48, 240);
-  const Color ring = ui::pal::Reach;
-
-  BeginScissorMode(static_cast<int>(viewport.x), static_cast<int>(viewport.y),
-                   static_cast<int>(viewport.width), static_cast<int>(viewport.height));
-  // The translucent fill is only laid down at close range: a sea-sized disc would wash the
-  // chart out, while the outline reads at any zoom.
-  if (radius <= 620.0f) {
-    DrawCircleSector(center, radius, 0.0f, 360.0f, segments,
-                     Color{ring.r, ring.g, ring.b, 24});
-  }
-  DrawPolyLinesEx(center, segments, radius, 0.0f, 1.6f, Color{ring.r, ring.g, ring.b, 200});
-  if (map_.scale() >= 5.0f) {
-    const int ticks = std::min(16, std::max(4, static_cast<int>(reachKm / 100.0f)));
-    for (int i = 0; i < ticks; ++i) {
-      const float angle = static_cast<float>(i) * 2.0f * PI / ticks;
-      const Vector2 inner{center.x + std::cos(angle) * (radius - 4.0f),
-                          center.y + std::sin(angle) * (radius - 4.0f)};
-      const Vector2 outer{center.x + std::cos(angle) * (radius + 4.0f),
-                          center.y + std::sin(angle) * (radius + 4.0f)};
-      DrawLineEx(inner, outer, 1.0f, ui::pal::BrassHi);
-    }
-  }
-  EndScissorMode();
-}
-
 void App::drawBoatHoverCard(Vector2 anchor, const std::string& name, const std::string& origin,
-                             float hp, float maxHp, Color factionColor) {
-  // Simple Age of Empires 3 style vessel hover card: name, origin, life
+                             float hp, float maxHp, Color /*factionColor*/) {
+  // Plain dark plaque, white text only: no frames, no tinting, no gradients.
   const float width = 192.0f;
   const float height = 48.0f;
   const float screenWidth = static_cast<float>(GetScreenWidth());
@@ -4577,35 +4590,40 @@ void App::drawBoatHoverCard(Vector2 anchor, const std::string& name, const std::
   const float y = std::clamp(anchor.y + 14.0f, minY, maxY);
 
   const Rectangle card{x, y, width, height};
-  raisedPanel(card);
-  ui::brassFrame(card, 1.2f, false);
+  DrawRectangleRec(card, Color{12, 14, 16, 255});
 
-  // Line 1: Boat name & Country Origin
-  label(trimTo(name, 18), card.x + 8.0f, card.y + 5.0f, 14.0f, ui::pal::Text, FontWeight::Bold);
+  // Line 1: Boat name & Country Origin. A hostile card has no name: its lead figure is
+  // power, so it carries the stat_power icon instead.
+  const bool powerCard = origin.empty();
+  if (powerCard) {
+    drawIconByName("stat_power", {card.x + 8.0f, card.y + 5.0f, 16.0f, 16.0f}, WHITE);
+  }
+  label(trimTo(name, 18), card.x + (powerCard ? 28.0f : 8.0f), card.y + 5.0f, 14.0f, WHITE,
+        FontWeight::Bold);
   if (!origin.empty()) {
     const std::string tag = trimTo(origin, 10);
     const float tagW = measureText(tag, 12.0f, FontWeight::SemiBold).x;
-    label(tag, card.x + card.width - 8.0f - tagW, card.y + 6.0f, 12.0f, factionColor, FontWeight::SemiBold);
+    label(tag, card.x + card.width - 8.0f - tagW, card.y + 6.0f, 12.0f, WHITE,
+          FontWeight::SemiBold);
   }
 
   // Line 2: Life readout and bar
   const float safeMax = maxHp > 0.0f ? maxHp : 1000.0f;
   const float fraction = std::clamp(hp / safeMax, 0.0f, 1.0f);
-  const std::string hpText = "HP " + std::to_string(static_cast<int>(std::round(hp))) + " / " +
-                             std::to_string(static_cast<int>(std::round(safeMax)));
-  label(hpText, card.x + 8.0f, card.y + 24.0f, 12.0f, ui::pal::Parchment, FontWeight::SemiBold);
+  const std::string hpText = number(hp) + " / " + number(safeMax);
+  drawIconByName("stat_health", {card.x + 8.0f, card.y + 23.0f, 13.0f, 13.0f}, WHITE);
+  label(hpText, card.x + 25.0f, card.y + 24.0f, 12.0f, WHITE, FontWeight::SemiBold);
 
-  const Rectangle meter{card.x + 8.0f, card.y + 39.0f, card.width - 16.0f, 4.0f};
-  DrawRectangleRec({meter.x - 1.0f, meter.y - 1.0f, meter.width + 2.0f, meter.height + 2.0f}, Fade(BLACK, 0.8f));
-  DrawRectangleRec(meter, ui::pal::Well);
-  const Color hpColor = fraction > 0.5f ? ui::pal::Ready : (fraction > 0.25f ? ui::pal::Warn : ui::pal::Alarm);
-  DrawRectangleRec({meter.x, meter.y, meter.width * fraction, meter.height}, hpColor);
+  // The card's own life bar, cut into the same compartments the chart uses, so the readout
+  // below a hull and the card under the cursor speak the same visual language.
+  const Rectangle meter{card.x + 8.0f, card.y + 38.0f, card.width - 16.0f, 6.0f};
+  compartmentBoard(meter, fraction, 12);
 }
 
 void App::drawBatteryCard(Vector2 anchor, const std::string& title, const std::string& tag,
-                          Color tagColor, float /*power*/, float /*reachKm*/,
+                          Color /*tagColor*/, float /*power*/, float /*reachKm*/,
                           const std::string& services) {
-  // Simplified Age of Empires 3 style port hover plaque
+  // Plain dark plaque, white text only: no frames, no tinting, no gradients.
   const float width = 192.0f;
   const float height = services.empty() ? 44.0f : 58.0f;
   const float screenWidth = static_cast<float>(GetScreenWidth());
@@ -4619,12 +4637,12 @@ void App::drawBatteryCard(Vector2 anchor, const std::string& title, const std::s
   const float y = std::clamp(anchor.y + 14.0f, minY, maxY);
 
   const Rectangle card{x, y, width, height};
-  raisedPanel(card);
-  ui::brassFrame(card, 1.2f, false);
-  label(trimTo(title, 22), card.x + 8.0f, card.y + 5.0f, 14.0f, ui::pal::BrassHi, FontWeight::Bold);
-  label(tag, card.x + 8.0f, card.y + 24.0f, 12.0f, tagColor, FontWeight::SemiBold);
+  DrawRectangleRec(card, Color{12, 14, 16, 255});
+  label(trimTo(title, 22), card.x + 8.0f, card.y + 5.0f, 14.0f, WHITE, FontWeight::Bold);
+  label(trimTo(tag, 24), card.x + 8.0f, card.y + 24.0f, 12.0f, WHITE, FontWeight::SemiBold);
   if (!services.empty()) {
-    label(trimTo(services, 28), card.x + 8.0f, card.y + 40.0f, 11.0f, ui::pal::TextDim, FontWeight::Regular);
+    label(trimTo(services, 28), card.x + 8.0f, card.y + 40.0f, 11.0f, WHITE,
+          FontWeight::Regular);
   }
 }
 
@@ -4673,19 +4691,16 @@ void App::drawNavalOverlays(const Rectangle& viewport) {
   }
 
   const float hullLength = (map_.scale() > 8.0f ? 34.0f : 24.0f) * kUiIconScale;
-  // At world zoom a bar under every hull would be visual noise, so a lone ship only labels
-  // itself once the map is deep enough - or when it is selected, which always earns a readout.
-  const bool zoomedIn = map_.scale() > 6.0f;
 
   // Where a damaged hull's medical cross goes. They are collected first and drawn on top of
-  // every bar and nameplate at the end, so the warning is never buried under its own readout.
+  // every bar and banner at the end, so the warning is never buried under its own readout.
   std::vector<Vector2> repairMarks;
 
   for (const auto& entry : groups) {
     const std::vector<int>& members = entry.second;
 
     Vector2 center{0.0f, 0.0f};
-    float top = viewport.y + viewport.height;
+    float bottom = viewport.y;
     float health = 0.0f;
     float maxHealth = 0.0f;
     float power = 0.0f;
@@ -4695,13 +4710,13 @@ void App::drawNavalOverlays(const Rectangle& viewport) {
       const size_t slot = static_cast<size_t>(index);
       center.x += screen[slot].x;
       center.y += screen[slot].y;
-      top = std::min(top, screen[slot].y);
+      bottom = std::max(bottom, screen[slot].y);
       if (navalSelected(units[slot].id)) selected = true;
       const NavalVessel* klass = catalog_.navalVesselById(units[slot].classId);
       if (klass == nullptr) continue;
       health += units[slot].health;
       maxHealth += units[slot].maxHealth;
-      power += klass->totalPower();
+      power += hullPower(*klass);
       ++statted;
     }
     if (statted == 0) continue;
@@ -4733,52 +4748,23 @@ void App::drawNavalOverlays(const Rectangle& viewport) {
     const bool damaged = maxHealth > 0.0f && health < maxHealth;
 
     if (members.size() == 1) {
-      const float barWidth = std::max(30.0f, hullLength * 1.6f);
-      const Rectangle bar{center.x - barWidth * 0.5f, center.y + hullLength * 0.5f + 7.0f,
-                          barWidth, 4.0f};
-      compartmentBoard(bar, maxHealth > 0.0f ? health / maxHealth : 0.0f,
-                       hullLength < 24.0f ? 6 : 8);
-      const std::string value = number(power);
-      const Vector2 size = measureText(value, 11.0f, FontWeight::Bold);
-      label(value, bar.x + bar.width + 5.0f, bar.y + bar.height * 0.5f - size.y * 0.5f, 11.0f,
-            selected ? kGold : ui::pal::AdmOverlay, FontWeight::Bold);
-
-      // A lone fleet ship still wears its command: a compact Stellaris-style nameplate with
-      // the admiral's portrait rides above the hull, so a spread-out squadron reads as
-      // commanded even before it closes up into one banner.
-      Rectangle nameplate{};
-      if (groupFleet != nullptr && (selected || zoomedIn)) {
-        const std::string title = trimTo(groupFleet->name, 20);
-        const std::string subtitle = groupAdmiral != nullptr
-                                         ? "ADM " + trimTo(groupAdmiral->fullName(), 20)
-                                         : "no admiral embarked";
-        const float textWidth = std::max(measureText(title, 11.0f, FontWeight::Bold).x,
-                                         measureText(subtitle, 10.0f, FontWeight::SemiBold).x);
-        const float plateWidth =
-            std::max(148.0f, textWidth + (groupAdmiral != nullptr ? 46.0f : 18.0f));
-        const Rectangle plate{center.x - plateWidth * 0.5f, top - 44.0f, plateWidth, 36.0f};
-        nameplate = plate;
-        raisedPanel(plate);
-        if (selected) {
-          DrawRectangleLinesEx({plate.x - 1.0f, plate.y - 1.0f, plate.width + 2.0f,
-                                plate.height + 2.0f},
-                               1.0f, kAccent);
-        }
-        const float textX = groupAdmiral != nullptr ? plate.x + 40.0f : plate.x + 8.0f;
-        if (groupAdmiral != nullptr) {
-          drawAdmiralPortrait(*groupAdmiral, {plate.x + 5.0f, plate.y + 3.0f, 30.0f, 30.0f});
-        }
-        label(title, textX, plate.y + 3.0f, 11.0f, kText, FontWeight::Bold);
-        label(subtitle, textX, plate.y + 18.0f, 10.0f,
-              groupAdmiral != nullptr ? kGold : kMuted, FontWeight::SemiBold);
-      }
-      // Beside the nameplate when the ship flies one, otherwise over the masts, so the cross
-      // never lands on the flag's own text.
-      if (damaged) {
-        repairMarks.push_back(nameplate.width > 0.0f
-                                  ? Vector2{nameplate.x - 13.0f,
-                                            nameplate.y + nameplate.height * 0.5f}
-                                  : Vector2{center.x, top - 20.0f});
+      // A selected hull already flies its own bottom plate (class, power and life bar) from the
+      // hull pass. Only the unselected ship needs the plain bar here, so the selected ship is
+      // never given two readouts for the same water.
+      if (!selected) {
+        const float barWidth = std::max(30.0f, hullLength * 1.6f);
+        const Rectangle bar{center.x - barWidth * 0.5f, center.y + hullLength * 0.5f + 7.0f,
+                            barWidth, 4.0f};
+        compartmentBoard(bar, maxHealth > 0.0f ? health / maxHealth : 0.0f,
+                         hullLength < 24.0f ? 6 : 8);
+        // Power is an icon plus its figure, never the word "PWR".
+        const std::string value = number(power);
+        const Vector2 size = measureText(value, 11.0f, FontWeight::Bold);
+        drawIconByName("stat_power", {bar.x + bar.width + 4.0f, bar.y - 5.0f, 12.0f, 12.0f},
+                       ui::pal::AdmOverlay);
+        label(value, bar.x + bar.width + 18.0f, bar.y + bar.height * 0.5f - size.y * 0.5f, 11.0f,
+              ui::pal::AdmOverlay, FontWeight::Bold);
+        if (damaged) repairMarks.push_back({center.x, bar.y + bar.height + 8.0f});
       }
       continue;
     }
@@ -4790,35 +4776,36 @@ void App::drawNavalOverlays(const Rectangle& viewport) {
                                                    : std::to_string(ships) + " SHIPS";
     const std::string subtitle =
         groupAdmiral != nullptr ? "ADM " + trimTo(groupAdmiral->fullName(), 24) : "";
-    const std::string hpText = "HP " + number(health);
-    const std::string pwrText = "PWR " + number(power);
+    const std::string hpText = number(health);
+    const std::string pwrText = number(power);
     const float titleWidth = measureText(title, 12.0f, FontWeight::Bold).x;
     const float hpWidth = measureText(hpText, 12.0f, FontWeight::Bold).x;
     const float pwrWidth = measureText(pwrText, 12.0f, FontWeight::Bold).x;
     const float portraitWidth = groupAdmiral != nullptr ? 34.0f : 0.0f;
     const float plateWidth = std::max(
         172.0f, portraitWidth + std::max(titleWidth, measureText(subtitle, 10.0f).x) +
-                    hpWidth + pwrWidth + 62.0f);
+                    hpWidth + pwrWidth + 92.0f);
     const float plateHeight = groupAdmiral != nullptr ? 48.0f : 36.0f;
-    const Rectangle plate{center.x - plateWidth * 0.5f, top - plateHeight - 14.0f, plateWidth,
-                          plateHeight};
+    // The pooled banner sits under the formation, not over it: the chart above the ships stays
+    // open water, and the plate carries the shared life bar along its foot.
+    const float plateY = std::min(bottom + hullLength * 0.5f + 10.0f,
+                                  viewport.y + viewport.height - plateHeight - 6.0f);
+    const Rectangle plate{center.x - plateWidth * 0.5f, plateY, plateWidth, plateHeight};
     raisedPanel(plate);
-    if (selected) {
-      DrawRectangleLinesEx({plate.x - 1.0f, plate.y - 1.0f, plate.width + 2.0f, plate.height + 2.0f},
-                           1.0f, kAccent);
-    }
     if (groupAdmiral != nullptr) {
-      drawAdmiralPortrait(*groupAdmiral, {plate.x + 5.0f, plate.y + 7.0f, 34.0f, 34.0f});
+        drawAdmiralPortrait(fonts_, *groupAdmiral, {plate.x + 5.0f, plate.y + 7.0f, 34.0f, 34.0f});
     }
     const float textX = plate.x + (groupAdmiral != nullptr ? 46.0f : 10.0f);
     label(title, textX, plate.y + 5.0f, 12.0f, kText, FontWeight::Bold);
     if (!subtitle.empty()) {
       label(subtitle, textX, plate.y + 21.0f, 10.0f, kGold, FontWeight::SemiBold);
     }
-    label(hpText, plate.x + plate.width - 10.0f - pwrWidth - 12.0f - hpWidth, plate.y + 6.0f,
-          12.0f, kGreen, FontWeight::Bold);
-    label(pwrText, plate.x + plate.width - 10.0f - pwrWidth, plate.y + 6.0f, 12.0f, kGold,
-          FontWeight::Bold);
+    const float pwrX = plate.x + plate.width - 10.0f - pwrWidth;
+    const float hpX = pwrX - 12.0f - 14.0f - hpWidth - 16.0f;
+    drawIconByName("stat_health", {hpX - 15.0f, plate.y + 7.0f, 13.0f, 13.0f}, kGreen);
+    label(hpText, hpX, plate.y + 6.0f, 12.0f, kGreen, FontWeight::Bold);
+    drawIconByName("stat_power", {pwrX - 15.0f, plate.y + 7.0f, 13.0f, 13.0f}, kGold);
+    label(pwrText, pwrX, plate.y + 6.0f, 12.0f, kGold, FontWeight::Bold);
     compartmentBoard({plate.x + 10.0f, plate.y + plate.height - 12.0f, plate.width - 20.0f, 8.0f},
                      maxHealth > 0.0f ? health / maxHealth : 0.0f, 10);
 
@@ -4830,13 +4817,13 @@ void App::drawNavalOverlays(const Rectangle& viewport) {
   }
 
   // Damage is a steady signal, not an always-bobbing animation: a stamped cross on a small
-  // brass plate remains readable without competing with ship movement.
+  // plate remains readable without competing with ship movement.
   for (const Vector2& at : repairMarks) {
-    const Rectangle plate{at.x - 8.0f, at.y - 8.0f, 16.0f, 16.0f};
-    ui::fillChamfered(plate, 3.0f, ui::pal::Hull);
-    ui::outlineChamfered(plate, 3.0f, ui::pal::Warn);
-    DrawRectangleRec({at.x - 1.5f, at.y - 5.0f, 3.0f, 10.0f}, ui::pal::PaperHi);
-    DrawRectangleRec({at.x - 5.0f, at.y - 1.5f, 10.0f, 3.0f}, ui::pal::PaperHi);
+    const Rectangle mark{at.x - 6.0f, at.y - 6.0f, 12.0f, 12.0f};
+    DrawRectangleRec(mark, ui::pal::Hull);
+    DrawRectangleLinesEx(mark, 1.0f, ui::pal::Warn);
+    DrawRectangleRec({at.x - 1.0f, at.y - 4.0f, 2.0f, 8.0f}, ui::pal::Warn);
+    DrawRectangleRec({at.x - 4.0f, at.y - 1.0f, 8.0f, 2.0f}, ui::pal::Warn);
   }
 }
 
@@ -4929,34 +4916,42 @@ bool drawIconByName(const std::string& name, Rectangle box, Color tint) {
 /// The flag asset for a naval class's origin. A few classes were built for states that no
 /// longer exist; they fly the flag of their principal successor rather than showing nothing.
 
-void drawAdmiralPortrait(const Admiral& admiral, Rectangle box) {
-  ui::fillChamfered(box, 3.0f, ui::pal::SearchBg);
-  const Texture2D* photo = cachedPhoto(admiral.pathPhoto);
-  if (photo != nullptr && photo->width > 0 && photo->height > 0) {
-    // Cover-crop instead of letterboxing: a leader portrait should fill its frame, and the
-    // source photos have different aspect ratios.
-    const float imageAspect = static_cast<float>(photo->width) / static_cast<float>(photo->height);
-    const float boxAspect = box.width / box.height;
-    Rectangle source{0.0f, 0.0f, static_cast<float>(photo->width),
-                     static_cast<float>(photo->height)};
-    if (imageAspect > boxAspect) {
-      source.width = source.height * boxAspect;
-      source.x = (static_cast<float>(photo->width) - source.width) * 0.5f;
-    } else {
-      source.height = source.width / boxAspect;
-      source.y = (static_cast<float>(photo->height) - source.height) * 0.5f;
-    }
-    DrawTexturePro(*photo, source, box, {0.0f, 0.0f}, 0.0f, WHITE);
-  } else {
-    std::string initials;
-    if (!admiral.name.empty()) initials.push_back(admiral.name.front());
-    if (!admiral.surname.empty()) initials.push_back(admiral.surname.front());
-    const int size = static_cast<int>(std::max(14.0f, box.height * 0.38f));
-    const int width = MeasureText(initials.c_str(), size);
-    DrawText(initials.c_str(), static_cast<int>(box.x + (box.width - width) * 0.5f),
-             static_cast<int>(box.y + (box.height - size) * 0.5f), size, kMuted);
+void drawAdmiralPortrait(FontBook& fonts, const Admiral& admiral, Rectangle box) {
+  ui::fillChamfered(box, 3.0f, ui::pal::Well);
+  ui::outlineChamfered(box, 3.0f, ui::pal::Plate);
+
+  const float cx = box.x + box.width * 0.5f;
+  const float cy = box.y + box.height * 0.42f;
+
+  // Stenciled naval rank insignia: tactical stars and gold braid
+  const int rankStars = (admiral.id % 4) + 1;
+  const float starSpacing = std::min(14.0f, (box.width - 16.0f) / static_cast<float>(rankStars));
+  const float startX = cx - (static_cast<float>(rankStars - 1) * starSpacing) * 0.5f;
+
+  for (int s = 0; s < rankStars; ++s) {
+    const float sx = startX + static_cast<float>(s) * starSpacing;
+    const float sy = cy - 6.0f;
+    DrawLineEx({sx, sy - 5.0f}, {sx, sy + 5.0f}, 1.5f, ui::pal::BrassHi);
+    DrawLineEx({sx - 5.0f, sy}, {sx + 5.0f, sy}, 1.5f, ui::pal::BrassHi);
+    DrawCircleV({sx, sy}, 1.5f, ui::pal::Brass);
   }
-  ui::outlineChamfered(box, 3.0f, kBevelLo);
+
+  // Naval service braid stripes along the base:
+  const float stripeY = box.y + box.height - 12.0f;
+  const float stripeW = box.width - 16.0f;
+  DrawLineEx({box.x + 8.0f, stripeY}, {box.x + 8.0f + stripeW, stripeY}, 2.0f, ui::pal::Brass);
+  DrawLineEx({box.x + 12.0f, stripeY - 4.0f}, {box.x + box.width - 12.0f, stripeY - 4.0f}, 1.0f, ui::pal::BrassHi);
+
+  // Initials in Eurostile:
+  std::string initials;
+  if (!admiral.name.empty()) initials.push_back(admiral.name.front());
+  if (!admiral.surname.empty()) initials.push_back(admiral.surname.front());
+  if (!initials.empty()) {
+    const float size = std::max(14.0f, box.height * 0.28f);
+    const Vector2 measured = fonts.measure(initials, size, FontWeight::Bold);
+    fonts.draw(initials, cx - measured.x * 0.5f, cy + 4.0f, size, ui::pal::Text,
+               FontWeight::Bold);
+  }
 }
 
 const Texture2D* flagForOrigin(const std::string& origin) {
@@ -5295,7 +5290,7 @@ void App::drawFleetCommandScreen() {
   const FleetLimits limits = game_.fleetLimits();
   const float tabY = area.y + 42.0f;
   const char* const kTabs[2] = {"FLEETS", "ADMIRALTY"};
-  // One command bar for both desks: the tab pair reads as one instrument with a brass
+  // One command bar for both desks: the tab pair reads as one instrument with an intent
   // marker gliding beneath the desk in view.
   const int chosenTab =
       segmented({area.x + 16.0f, tabY, 260.0f, 28.0f}, kTabs, 2, fleetCommandTab_,
@@ -5401,7 +5396,7 @@ void App::drawFleetCommandScreen() {
       const Admiral* admiral = game_.admiralById(recap.admiralId);
       const float textX = card.x + 72.0f;
       if (admiral != nullptr) {
-        drawAdmiralPortrait(*admiral, {card.x + 8.0f, card.y + 8.0f, 56.0f, 56.0f});
+        drawAdmiralPortrait(fonts_, *admiral, {card.x + 8.0f, card.y + 8.0f, 56.0f, 56.0f});
       } else {
         const Rectangle emptyPortrait{card.x + 8.0f, card.y + 8.0f, 56.0f, 56.0f};
         sunkenPanel(emptyPortrait);
@@ -5496,7 +5491,7 @@ void App::drawFleetCommandScreen() {
     label("FLAG OFFICER", admiralBox.x + 10.0f, admiralBox.y + 6.0f, 12.0f, kMuted,
           FontWeight::SemiBold);
     if (admiral != nullptr) {
-      drawAdmiralPortrait(*admiral, {admiralBox.x + 8.0f, admiralBox.y + 20.0f, 68.0f, 68.0f});
+      drawAdmiralPortrait(fonts_, *admiral, {admiralBox.x + 8.0f, admiralBox.y + 20.0f, 68.0f, 68.0f});
       const float flagX = admiralBox.x + 86.0f;
       label(trimTo(admiral->fullName(), 30), flagX, admiralBox.y + 20.0f, 18.0f, kGold,
             FontWeight::Bold);
@@ -5596,7 +5591,7 @@ void App::drawFleetCommandScreen() {
         label(trimTo(unit->className, 28), rowTextX, row.y + 4.0f, 15.0f,
               unit->sunk() ? kRed : kText, FontWeight::SemiBold);
         const std::string meta = "HP " + number(unit->health) + "/" + number(unit->maxHealth) +
-                                 (klass != nullptr ? "   PWR " + number(klass->totalPower()) : "") +
+                                 (klass != nullptr ? "   PWR " + number(hullPower(*klass)) : "") +
                                  "   #" + std::to_string(unit->id);
         label(meta, rowTextX, row.y + 22.0f, 12.0f, unit->sunk() ? kRed : kMuted);
         if (button({row.x + row.width - 78.0f, row.y + 6.0f, 68.0f, 24.0f},
@@ -5680,7 +5675,7 @@ void App::drawFleetCommandScreen() {
     }
     ui::listRow(card, admiral.fleetId != 0,
                 CheckCollisionPointRec(GetMousePosition(), card));
-    drawAdmiralPortrait(admiral, {card.x + 12.0f, card.y + 20.0f, 78.0f, 78.0f});
+    drawAdmiralPortrait(fonts_, admiral, {card.x + 12.0f, card.y + 20.0f, 78.0f, 78.0f});
     // The officer's ensign sits under the portrait, so the roster reads by nation as well as
     // by face; flags and portraits share one column instead of fighting for the name line.
     const Texture2D* admiralFlag = flagForOrigin(admiral.nationality);
@@ -6081,6 +6076,8 @@ void App::drawResearchScreen() {
     const bool affordable = cost >= 0 && game_.researchPoints() >= cost;
     const bool selected = researchSelectedId_ == tech.id;
     const bool hovered = overView && CheckCollisionPointRec(mouse, r);
+    // A node no system reads: still drawn, so the dependency graph stays whole, but not sold.
+    const bool planned = !technologyHasEffect(tech.id);
 
     Color sheet = ui::pal::ResearchNode;
     Color edge = ui::pal::PlateHi;
@@ -6100,7 +6097,7 @@ void App::drawResearchScreen() {
     }
     // The queued node is bracketed by the survey team: the corner marks pulse at the same
     // slow cadence the plot-room uses for anything under way.
-    if (unlocked && affordable && !maxed) {
+    if (unlocked && affordable && !maxed && !planned) {
       const float breath = anim::breathe(nowMs_, 1500.0, 0.35f, 0.8f);
       ui::brackets({r.x - 3.0f, r.y - 3.0f, r.width + 6.0f, r.height + 6.0f},
                    Fade(kGold, breath), 6.0f * researchZoom_);
@@ -6112,8 +6109,9 @@ void App::drawResearchScreen() {
     }
     if (hovered) {
       std::string tip = tech.summary;
+      if (planned) tip += "\nStatus: Planned - no system reads this technology yet.";
       if (maxed) {
-        tip += "\nStatus: Fully Researched (Level " + std::to_string(level) + ")";
+        tip += "\nStatus: Researched";
       } else if (!unlocked) {
         tip += "\nStatus: Locked (Requires prerequisites)";
       } else {
@@ -6147,7 +6145,7 @@ void App::drawResearchScreen() {
                pip < level ? kGreen : ui::pal::TextDim, pipSize * 0.5f);
     }
 
-    if (unlocked && !maxed) {
+    if (unlocked && !maxed && !planned) {
       ui::lamp({r.x + pad + 4.0f * (pipSize + 2.0f * researchZoom_),
                 pipY + pipSize * 0.5f}, affordable, affordable ? kGold : kRed, pipSize * 0.48f);
     }
@@ -6160,6 +6158,10 @@ void App::drawResearchScreen() {
     if (maxed) {
       status = "RESEARCHED";
       statusColor = kGreen;
+    } else if (planned) {
+      // Ahead of LOCKED: a node nothing reads is never worth unlocking, and saying so only
+      // once its whole chain has been bought is too late to help.
+      status = "PLANNED";
     } else if (!unlocked) {
       status = "LOCKED";
     } else {
@@ -6237,11 +6239,12 @@ void App::drawResearchScreen() {
     const bool maxed = cost < 0;
     const bool unlocked = techUnlocked(levels, tech.id);
     const bool affordable = cost >= 0 && game_.researchPoints() >= cost;
+    const bool planned = !technologyHasEffect(tech.id);
 
     label(trimTo(tech.name, 26), detail.x + 16.0f, y, 20.0f, kText, FontWeight::Bold);
     y += 26.0f;
-    label("LEVEL " + std::to_string(level) + " / " + std::to_string(kMaxTechLevel),
-          detail.x + 16.0f, y, 15.0f, kGold, FontWeight::SemiBold);
+    label(level > 0 ? "UNLOCKED" : "NOT UNLOCKED",
+          detail.x + 16.0f, y, 15.0f, level > 0 ? kGreen : kGold, FontWeight::SemiBold);
     y += 22.0f;
     const float buttonY = detail.y + detail.height - 52.0f;
 
@@ -6254,6 +6257,15 @@ void App::drawResearchScreen() {
     if (!effect.empty()) {
       for (const std::string& line : wrapText(effect, 14.0f, detail.width - 32.0f)) {
         label(line, detail.x + 16.0f, y, 14.0f, kText);
+        y += 17.0f;
+      }
+      y += 6.0f;
+    }
+    if (planned) {
+      for (const std::string& line : wrapText(
+               "PLANNED - no system reads this technology yet. Points spent on it buy nothing.",
+               14.0f, detail.width - 32.0f)) {
+        label(line, detail.x + 16.0f, y, 14.0f, kAccent);
         y += 17.0f;
       }
       y += 6.0f;
@@ -6319,7 +6331,7 @@ void App::drawResearchScreen() {
         }
         buttonText = missing.empty() ? "Prerequisites locked" : "Locked: need " + trimTo(missing, 20);
       } else if (affordable) {
-        buttonText = "Research level " + std::to_string(level + 1);
+        buttonText = std::string("Research") + (planned ? " (no effect)" : "");
       } else {
         buttonText = "Insufficient points (need " + std::to_string(cost) + ")";
       }
@@ -6873,6 +6885,8 @@ void App::debugShowScreen(const std::string& name) {
         game_.upgradePort(port->id, error);
         game_.installPortModule(port->id, 2, 200, error);
         shipyardPortId_ = port->id;
+        // A capture cannot type into the search field, so the harness may pre-fill it.
+        if (const char* query = std::getenv("SEA_BUILDER_QUERY")) shipyardQuery_ = query;
         if (shipyardSelectedId_ == 0 && !catalog_.navalVessels().empty()) {
           // Park the detail card on a class so a capture shows the populated 3D well.
           shipyardSelectedId_ = catalog_.navalVessels().front().id;
@@ -7145,6 +7159,13 @@ std::string App::debugStatus() const {
     out << regionTag(game_.factions()[index].region) << ":" << game_.factions()[index].countryIso2;
   }
   out << " ";
+  // The lead hull's stance, so a scripted run can be checked for the stance control actually
+  // reaching the simulation. -1 means nothing is selected.
+  int leadStance = -1;
+  if (!selectedNaval_.empty()) {
+    const NavalUnit* leadStanceUnit = game_.navalUnitById(selectedNaval_.front());
+    if (leadStanceUnit != nullptr) leadStance = leadStanceUnit->posture;
+  }
   out << "screen=" << screen << " navOpen=" << (navigationOpen_ ? 1 : 0)
       << " selectedPort=" << (selectedPort_ != nullptr ? selectedPort_->id : 0) << " "
       << "money=" << static_cast<long long>(game_.money())
@@ -7152,7 +7173,7 @@ std::string App::debugStatus() const {
       << " ports=" << game_.ownedPortCount() << " vessels=" << game_.ownedVesselCount()
       << " naval=" << game_.navalUnitCount() << " fleets=" << game_.fleets().size()
       << " admirals=" << game_.hiredAdmiralCount() << " selected=" << selectedNaval_.size()
-      << " killFeed=" << killFeed_.size()
+      << " stance=" << leadStance
       << " voyages=" << game_.voyages().size() << " departure=" << navDeparture_
       << " arrival=" << navArrival_ << " goods=" << navCargoCode_;
   if (!game_.voyages().empty()) {
@@ -7187,264 +7208,90 @@ std::string App::debugStatus() const {
 // ---------------------------------------------------------------------------
 
 void App::drainMessages() {
-  for (std::string& message : game_.takeMessages()) inbox_.push_back(std::move(message));
+  // Game messages are plain text over the chart, never a panel that must be dismissed.
+  for (const std::string& message : game_.takeMessages()) {
+    showToast(message, kToastInfo);
+  }
 }
 
 void App::recordKillFeed(const std::vector<CombatEvent>& events) {
+  // A sinking is a one-line notice. Losing one of yours is an alarm; an enemy's is news.
   for (const CombatEvent& event : events) {
     if (event.kind != CombatEvent::Kind::Kill) continue;
-
-    KillFeedEntry entry;
-    entry.attacker = event.attackerName.empty() ? "Unknown" : event.attackerName;
-    entry.victim = event.victimName.empty() ? "Unknown" : event.victimName;
-    entry.attackerIsAlly = event.attackerIsAlly;
-    entry.victimIsAlly = event.victimIsAlly;
-    entry.expiresAtMs = nowMs_ + 7000.0;
-    // Newest first, like a shooter's kill feed: the latest kill sits at the top and the older
-    // lines slide down until they time out.
-    killFeed_.insert(killFeed_.begin(), std::move(entry));
-  }
-
-  if (killFeed_.size() > 5) killFeed_.resize(5);
-  killFeed_.erase(
-      std::remove_if(killFeed_.begin(), killFeed_.end(),
-                     [&](const KillFeedEntry& entry) { return entry.expiresAtMs <= nowMs_; }),
-      killFeed_.end());
-}
-
-void App::drawKillFeed() {
-  // A full-screen management plate would sit across the feed; leave it to the map and the
-  // fleet screens rather than stacking HUD text on a modal.
-  if (killFeed_.empty() || shipyardPortId_ != 0 || modulePopupPortId_ != 0) return;
-
-  const float width = static_cast<float>(GetScreenWidth());
-  // Sit clear of whichever right-hand panel is open. The navigation planner is the widest,
-  // so it decides the edge; otherwise the port information plate does.
-  float rightEdge = width - 14.0f;
-  if (navigationOpen_) {
-    rightEdge = width - 812.0f;
-  } else if (selectedPort_ != nullptr) {
-    rightEdge = width - 356.0f;
-  }
-
-  constexpr float kNameSize = 17.0f;
-  constexpr float kPad = 10.0f;
-  constexpr float kGap = 5.0f;
-  const std::string verb = "sinks";
-  const Vector2 verbSize = measureText(verb, kNameSize, FontWeight::SemiBold);
-  const float lineHeight = measureText("Ag", kNameSize, FontWeight::Bold).y;
-  const float boxHeight = std::max(30.0f, lineHeight + 10.0f);
-
-  float y = kTopBar + 12.0f;
-  for (const KillFeedEntry& entry : killFeed_) {
-    const Color attackerColor = entry.attackerIsAlly ? kBlue : kRed;
-    const Color victimColor = entry.victimIsAlly ? kBlue : kRed;
-
-    const Vector2 attackerSize = measureText(entry.attacker, kNameSize, FontWeight::Bold);
-    const Vector2 victimSize = measureText(entry.victim, kNameSize, FontWeight::Bold);
-    const float contentWidth = attackerSize.x + verbSize.x + victimSize.x + kGap * 2.0f;
-    const float boxWidth = contentWidth + kPad * 2.0f;
-
-    // Fade the oldest lines out over their last second instead of letting them pop away,
-    // and slide a fresh line in from its own right edge.
-    const double ageMs = std::max(0.0, 7000.0 - static_cast<double>(entry.expiresAtMs - nowMs_));
-    const float remaining = static_cast<float>(entry.expiresAtMs - nowMs_);
-    const float alpha = std::clamp(remaining / 1000.0f, 0.0f, 1.0f);
-    const float slide = (1.0f - anim::outCubic(static_cast<float>(ageMs / 180.0))) * 26.0f;
-    const float x = std::max(8.0f, rightEdge - boxWidth) + slide;
-
-    ui::floatPlate({x, y, boxWidth, boxHeight}, Fade(ui::pal::PlateHi, alpha));
-    DrawRectangleRec({x + kPad, y + 1.0f, boxWidth - kPad * 2.0f, 1.0f},
-                     Fade(attackerColor, alpha * 0.7f));
-
-    const float textY = y + (boxHeight - lineHeight) * 0.5f;
-    float textX = x + kPad;
-    Color attackerTint = attackerColor;
-    attackerTint.a = static_cast<unsigned char>(attackerTint.a * alpha);
-    labelCentered(entry.attacker, {textX, textY, attackerSize.x, lineHeight}, kNameSize,
-                  attackerTint, FontWeight::Bold);
-    textX += attackerSize.x + kGap;
-
-    Color verbTint = kMuted;
-    verbTint.a = static_cast<unsigned char>(verbTint.a * alpha);
-    labelCentered(verb, {textX, textY, verbSize.x, lineHeight}, kNameSize, verbTint,
-                  FontWeight::SemiBold);
-    textX += verbSize.x + kGap;
-
-    Color victimTint = victimColor;
-    victimTint.a = static_cast<unsigned char>(victimTint.a * alpha);
-    labelCentered(entry.victim, {textX, textY, victimSize.x, lineHeight}, kNameSize, victimTint,
-                  FontWeight::Bold);
-
-    y += boxHeight + 4.0f;
+    // Hostile hulls are never named, in the feed as on the chart: their side is all the
+    // player is told.
+    const std::string attacker = event.attackerIsAlly
+                                     ? (event.attackerName.empty() ? "Your hull"
+                                                                   : event.attackerName)
+                                     : std::string("a hostile contact");
+    const std::string victim = event.victimIsAlly
+                                   ? (event.victimName.empty() ? "Hull" : event.victimName)
+                                   : std::string("Hostile contact");
+    showToast(victim + " sunk by " + attacker,
+              event.victimIsAlly ? kToastAlarm : kToastInfo);
   }
 }
 
 void App::drawMessages() {
+  // Information is a chart overlay only: it must never sit on top of a desk, a planner or a
+  // modal that the player is trying to use.
+  if (startMenu_ || pauseMenu_ || navigationOpen_ || shipyardPortId_ != 0 ||
+      modulePopupPortId_ != 0 || armamentPortId_ != 0 || infoVessel_ != nullptr ||
+      screen_ != Screen::Map) {
+    return;
+  }
   const float width = static_cast<float>(GetScreenWidth());
   const float height = static_cast<float>(GetScreenHeight());
 
+  // The coach card advances itself after a few seconds: information belongs on the chart as
+  // plain text, not in a box the player has to close before playing again.
+  constexpr double kInboxDwellMs = 7000.0;
+  if (!inbox_.empty() && nowMs_ - inboxAtMs_ > kInboxDwellMs) {
+    inbox_.erase(inbox_.begin());
+    inboxAtMs_ = nowMs_;
+  }
+
+  std::vector<std::string> lines;
   if (!inbox_.empty()) {
-    const Rectangle panel{width * 0.5f - 260.0f, height * 0.5f - 150.0f, 520.0f, 300.0f};
-    raisedPanel(panel);
-    const Rectangle header{panel.x + 4.0f, panel.y + 4.0f, panel.width - 8.0f, 30.0f};
-    headerStrip(header);
-    label("DELIVERY", header.x + 22.0f, header.y + 6.0f, 18.0f, kGreen, FontWeight::Bold);
-    // The queue position sits opposite the headline, so a pile-up of deliveries reads as a
-    // queue rather than as one message behind another.
-    label("1 OF " + std::to_string(inbox_.size()),
-          header.x + header.width - measureText("1 OF " + std::to_string(inbox_.size()), 13.0f,
-                                                FontWeight::Bold).x - 12.0f,
-          header.y + 9.0f, 13.0f, kMuted, FontWeight::Bold);
-
-    // Show the first message, wrapped.
-    std::istringstream words(inbox_.front());
-    std::string word;
-    std::string line;
-    float y = panel.y + 52.0f;
-    while (words >> word) {
-      const std::string candidate = line.empty() ? word : line + " " + word;
-      if (measureText(candidate, 16.0f).x > panel.width - 36.0f) {
-        label(line, panel.x + 18.0f, y, 16.0f, kText);
-        y += 20.0f;
-        line = word;
-      } else {
-        line = candidate;
-      }
-    }
-    if (!line.empty()){
-      // The source rect was the panel, not the image: sampling a 520x300 region from a much
-      // smaller photo smeared its edge pixels. Crop the whole texture and fit it, keeping the
-      // aspect ratio, into the 200x200 well beside the panel.
-      const Texture2D* portrait = cachedPhoto("chat_clement.png");
-      if (portrait != nullptr) {
-        const Rectangle box{panel.x - 300.0f, panel.y, 200.0f, 200.0f};
-        const float scale = std::min(box.width / static_cast<float>(portrait->width),
-                                     box.height / static_cast<float>(portrait->height));
-        const float drawWidth = static_cast<float>(portrait->width) * scale;
-        const float drawHeight = static_cast<float>(portrait->height) * scale;
-        DrawTexturePro(*portrait,
-                       {0.0f, 0.0f, static_cast<float>(portrait->width),
-                        static_cast<float>(portrait->height)},
-                       {box.x + (box.width - drawWidth) * 0.5f,
-                        box.y + (box.height - drawHeight) * 0.5f, drawWidth, drawHeight},
-                       {0.0f, 0.0f}, 0.0f, WHITE);
-      }
-      label(line, panel.x + 18.0f, y, 16.0f, kText);
-    }
-
-    if (button({panel.x + panel.width - 130.0f, panel.y + panel.height - 46.0f, 112.0f, 32.0f},
-               "Continue", true, true)) {
-      inbox_.erase(inbox_.begin());
+    const float maxWidth = std::min(760.0f, width - 80.0f);
+    for (const std::string& line : wrapText(inbox_.front(), 16.0f, maxWidth)) lines.push_back(line);
+    if (lines.size() > 6) {
+      lines.resize(6);
+      lines.back() += " ...";
     }
   }
 
-  drawToastStack();
-}
+  // Notices are short one-liners with their own short dwell.
+  constexpr double kNoticeDwellMs = 5000.0;
+  notices_.erase(std::remove_if(notices_.begin(), notices_.end(),
+                                [&](const std::pair<std::string, double>& notice) {
+                                  return nowMs_ - notice.second > kNoticeDwellMs;
+                                }),
+                 notices_.end());
+  for (const auto& notice : notices_) lines.push_back(notice.first);
 
-void App::drawToastStack() {
-  if (toastQueue_.empty()) return;
-  const float screenWidth = static_cast<float>(GetScreenWidth());
+  if (lines.empty()) return;
 
-  constexpr float kTextSize = 15.0f;
-  constexpr float kBoxMaxWidth = 460.0f;
-  constexpr double kEnterMs = 200.0;   // slide-in
-  constexpr double kExitMs = 320.0;    // last moments fade
-  constexpr float kMaxStack = 3.0f;    // no more than a shallow stack on screen
-
-  float y = kTopBar + 10.0f;
-  int shown = 0;
-  for (const ToastEntry& entry : toastQueue_) {
-    if (shown >= static_cast<int>(kMaxStack)) break;
-    const double remainMs = entry.expiresAtMs - nowMs_;
-    if (remainMs <= 0.0) continue;
-
-    const double ageMs = std::max(0.0, nowMs_ - entry.bornMs);
-    const float enter = anim::outCubic(static_cast<float>(ageMs / kEnterMs));
-    const float alpha = enter * std::clamp(static_cast<float>(remainMs / kExitMs), 0.0f, 1.0f);
-    if (alpha <= 0.01f) continue;
-
-    // The severity marks its tone and its glyph: four grades, never decorative.
-    const Color tone = severityTone(entry.severity);
-    std::vector<std::string> lines = wrapText(entry.text, kTextSize, kBoxMaxWidth - 56.0f);
-    if (lines.size() > 2) lines.resize(2);
-    float textWidth = 80.0f;
-    for (const std::string& line : lines) {
-      textWidth = std::max(textWidth, measureText(line, kTextSize, FontWeight::SemiBold).x);
-    }
-    const float boxWidth = std::clamp(textWidth + 56.0f, 200.0f, kBoxMaxWidth);
-    const float boxHeight = 14.0f + static_cast<float>(lines.size()) * 17.0f + 14.0f;
-    const float boxX = (screenWidth - boxWidth) * 0.5f;
-    const float boxY = y - (1.0f - enter) * 10.0f;
-    const Rectangle box{boxX, boxY, boxWidth, boxHeight};
-
-    ui::floatPlate(box, Fade(ui::pal::PlateHi, 0.9f * alpha));
-
-    // The mark: a plotted circle for information, a check for success, and the wedge and
-    // diamond that carry the warning's exclamation.
-    const float gx = box.x + 20.0f;
-    const float gy = box.y + 10.0f + static_cast<float>(lines.size()) * 8.5f;
-    switch (entry.severity) {
-      case kToastGood:
-        if (drawIconByName("ui_good", {gx - 8.0f, gy - 8.0f, 16.0f, 16.0f}, Fade(tone, alpha))) {
-          break;
-        }
-        DrawLineEx({gx - 5.0f, gy - 0.5f}, {gx - 1.0f, gy + 3.5f}, 1.8f, Fade(tone, alpha));
-        DrawLineEx({gx - 1.0f, gy + 3.5f}, {gx + 5.0f, gy - 4.0f}, 1.8f, Fade(tone, alpha));
-        break;
-      case kToastWarn:
-        DrawTriangle({gx, gy - 6.0f}, {gx - 6.0f, gy + 4.0f}, {gx + 6.0f, gy + 4.0f},
-                     Fade(tone, alpha));
-        DrawRectangleRec({gx - 1.0f, gy - 2.0f, 2.0f, 4.0f}, Fade(ui::pal::Hull, alpha));
-        DrawRectangleRec({gx - 1.0f, gy + 2.4f, 2.0f, 2.0f}, Fade(ui::pal::Hull, alpha));
-        break;
-      case kToastAlarm:
-        if (drawIconByName("ui_alarm", {gx - 8.0f, gy - 8.0f, 16.0f, 16.0f}, Fade(tone, alpha))) {
-          break;
-        }
-        DrawPoly({gx, gy}, 4, 6.2f, 45.0f, Fade(tone, alpha));
-        DrawRectangleRec({gx - 1.0f, gy - 2.4f, 2.0f, 4.0f}, Fade(ui::pal::Hull, alpha));
-        DrawRectangleRec({gx - 1.0f, gy + 2.2f, 2.0f, 2.0f}, Fade(ui::pal::Hull, alpha));
-        break;
-      default:
-        if (drawIconByName("ui_info", {gx - 8.0f, gy - 8.0f, 16.0f, 16.0f}, Fade(tone, alpha))) {
-          break;
-        }
-        DrawCircleLinesV({gx, gy}, 5.0f, Fade(tone, alpha));
-        DrawCircleV({gx, gy - 2.5f}, 1.2f, Fade(tone, alpha));
-        DrawRectangleRec({gx - 1.0f, gy + 0.5f, 2.0f, 3.5f}, Fade(tone, alpha));
-        break;
-    }
-
-    float textY = box.y + 8.0f;
-    for (const std::string& line : lines) {
-      label(line, box.x + 38.0f, textY, kTextSize, Fade(ui::pal::Text, alpha),
-            FontWeight::SemiBold);
-      textY += 17.0f;
-    }
-
-    // A thin remainder rule along the foot: the entry's own stay, draining to the right.
-    const float remainFraction = std::clamp(
-        static_cast<float>(remainMs / (toastQueue_.size() == 1 ? 4200.0 : 2400.0)), 0.0f, 1.0f);
-    const Rectangle track{box.x + 10.0f, box.y + box.height - 5.0f, box.width - 20.0f, 2.0f};
-    DrawRectangleRec(track, Fade(ui::pal::Well, alpha));
-    DrawRectangleRec({track.x, track.y, track.width * remainFraction, 2.0f},
-                     Fade(tone, alpha * 0.9f));
-
-    y += boxHeight + 8.0f;
-    ++shown;
+  // Raw text, one line after another, centred on the middle of the chart rather than pinned
+  // to the bottom bar. No plate, no border, no dismissal button.
+  const float lineHeight = 24.0f;
+  const float blockHeight = static_cast<float>(lines.size()) * lineHeight;
+  float y = std::clamp(height * 0.62f - blockHeight * 0.5f, kTopBar + 24.0f,
+                       height - kBottomBar - blockHeight - 16.0f);
+  for (const std::string& line : lines) {
+    labelCenteredOutlined(line, {0.0f, y, width, 22.0f}, 15.0f, WHITE, FontWeight::SemiBold);
+    y += lineHeight;
   }
 }
 
-void App::showToast(const std::string& text, int severity) {
-  // Cap the queue at 4 entries so a burst of events never creates a minutes-long backlog.
-  constexpr size_t kMaxToasts = 4;
-  if (toastQueue_.size() >= kMaxToasts) return;
-  // The first message earns the longest hold; the rest of a burst chains in behind it with a
-  // shorter stay, so a busy frame still plays the stack front to back.
-  const double hold = toastQueue_.empty() ? 4200.0 : 2400.0;
-  const double start = toastQueue_.empty() ? nowMs_ : toastQueue_.back().expiresAtMs;
-  toastQueue_.push_back({severity, text, nowMs_, start + hold});
+void App::showToast(const std::string& text, int /*severity*/) {
+  if (text.empty()) return;
+  // Keep the last few only: the chart reports what just happened, it does not keep a log.
+  for (const auto& notice : notices_) {
+    if (notice.first == text) return;  // a repeating message must not stack up
+  }
+  notices_.emplace_back(text, nowMs_);
+  if (notices_.size() > 3) notices_.erase(notices_.begin());
 }
 
 void App::setTooltip(Vector2 anchor, const std::string& text, const std::string& title,
@@ -7495,9 +7342,7 @@ void App::drawQueuedTooltip() {
   ui::floatPlate(box, Fade(ui::pal::PlateHi, 0.95f * appear));
   DrawRectangleRec({box.x + 10.0f, box.y + 1.0f, box.width - 20.0f, 1.0f},
                    Fade(ui::pal::Brass, appear));
-  drawIconByName("ui_info", {box.x + 8.0f, box.y + 8.0f, 15.0f, 15.0f},
-                 Fade(kAccent, appear));
-
+  // No bullet or circular icon in the hover card: the title and the copy are the card.
   float textY = box.y + 6.0f;
   if (!queuedTooltip_.title.empty()) {
     label(trimTo(queuedTooltip_.title, 36), box.x + 10.0f, box.y + 5.0f, 13.0f,

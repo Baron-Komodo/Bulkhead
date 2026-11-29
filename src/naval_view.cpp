@@ -57,6 +57,8 @@ const Spec kSpecs[] = {
     // The low-poly fishing boat is modelled bow-along +X, and its rod trails far off the
     // stern; the trimmed box frames the hull itself.
     {NavalModelKind::fishing, "models/fishing_boat_low_poly_style.glb", 90.0f, 0.08f},
+    // The merchantman the navigation fleet sails with.
+    {NavalModelKind::merchant, "models/marchandise.glb", 500.0f},
 
 };
 
@@ -252,19 +254,44 @@ const RenderTexture2D* NavalView::frameFor(NavalModelKind kind, double headingDe
 
 void NavalView::drawHull(NavalModelKind kind, double headingDeg, Vector2 center, float length,
                          Color tint) const {
-  const RenderTexture2D* frame = frameFor(kind, headingDeg);
-  if (frame == nullptr || frame->texture.id == 0) return;
+  const Sheet& sheet = sheets_[static_cast<int>(kind)];
+  if (!sheet.loaded || sheet.frames.empty()) return;
+
+  // The sheet only holds 15-degree steps. Drawing the nearest one makes a turning hull snap
+  // from frame to frame, so the two frames either side of the asked-for heading are blended:
+  // the hull then rotates continuously to the bearing it is actually holding.
+  constexpr double kStep = 360.0 / kFrameCount;
+  double heading = std::fmod(headingDeg, 360.0);
+  if (heading < 0.0) heading += 360.0;
+
+  const double exact = heading / kStep;
+  const double floorExact = std::floor(exact);
+  const int lowIndex = static_cast<int>(floorExact) % kFrameCount;
+  const int highIndex = (lowIndex + 1) % kFrameCount;
+  const float blend = static_cast<float>(exact - floorExact);
 
   const float scale = length / kHullPixels;
-  const float width = static_cast<float>(frame->texture.width) * scale;
-  const float height = static_cast<float>(frame->texture.height) * scale;
+  const float width = static_cast<float>(sheet.frames[0].texture.width) * scale;
+  const float height = static_cast<float>(sheet.frames[0].texture.height) * scale;
+  const Vector2 origin{0.0f, 0.0f};
 
-  // Render textures are stored bottom-up, so the source rectangle is flipped vertically or
-  // the hull draws upside down.
-  const Rectangle source{0.0f, 0.0f, static_cast<float>(frame->texture.width),
-                         -static_cast<float>(frame->texture.height)};
-  const Rectangle dest{center.x - width * 0.5f, center.y - height * 0.5f, width, height};
-  DrawTexturePro(frame->texture, source, dest, {0.0f, 0.0f}, 0.0f, tint);
+  auto drawFrame = [&](int index, Color color) {
+    const RenderTexture2D& frame = sheet.frames[static_cast<size_t>(index)];
+    if (frame.texture.id == 0) return;
+    // Render textures are stored bottom-up, so the source rectangle is flipped vertically or
+    // the hull draws upside down.
+    const Rectangle source{0.0f, 0.0f, static_cast<float>(frame.texture.width),
+                           -static_cast<float>(frame.texture.height)};
+    const Rectangle dest{center.x - width * 0.5f, center.y - height * 0.5f, width, height};
+    DrawTexturePro(frame.texture, source, dest, origin, 0.0f, color);
+  };
+
+  drawFrame(lowIndex, tint);
+  if (blend > 0.02f) {
+    Color tail = tint;
+    tail.a = static_cast<unsigned char>(static_cast<float>(tint.a) * blend);
+    drawFrame(highIndex, tail);
+  }
 }
 
 void NavalView::drawPreview(NavalModelKind kind, Rectangle bounds, double spinDeg) const {

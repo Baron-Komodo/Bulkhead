@@ -79,10 +79,11 @@ class App {
   /// single pooled banner when ships are close enough to read as one fleet.
   void drawNavalOverlays(const Rectangle& viewport);
 
-  /// Charts the water a battery covers: a ring on the map at the equirectangular scale. Only
-  /// the player's own ports and hulls ever fly one; a rival's reach stays off the chart.
-  void drawReachRing(const LatLng& at, float reachKm) const;
-  /// Small chart-table radar inset with current contacts and a clickable viewport box.
+  /// The Chart Plot's socket: a fixed instrument in the console's bottom-left corner. The
+  /// command panels stack above it, so the whole left column reads as one console.
+  Rectangle chartPlotBounds() const;
+
+  /// Small chart-table radar inset showing only the continent shapes; clicking recentres.
   void drawRadarScope();
   /// The small hover card for a harbour or a hull
   void drawBatteryCard(Vector2 anchor, const std::string& title, const std::string& tag,
@@ -101,7 +102,6 @@ class App {
   /// Turns the kill events of this frame into kill-feed lines, and draws the lines that have
   /// not expired. The feed is a HUD layer: attacker and victim take their side's colour.
   void recordKillFeed(const std::vector<CombatEvent>& events);
-  void drawKillFeed();
 
   /// The bounds of the selected-units action panel, shared by the drawing and the map's input
   /// guard so a click on the panel never also lands on the map underneath it.
@@ -145,10 +145,9 @@ class App {
   float glide(unsigned long long key, float target, double durationMs = 150.0);
   void kbdChip(const std::string& text, Vector2 at, float alpha = 1.0f);
   void sectionTitle(const std::string& text, float x, float y, float width);
-  /// A command bar: one brass marker gliding under the hovered (or active) segment.
+  /// A command bar: one intent marker gliding under the hovered (or active) segment.
   int segmented(Rectangle bounds, const char* const* labels, int count, int active,
                 unsigned long long salt, const bool* enabled = nullptr);
-  void drawToastStack();
 
 
   // Small immediate-mode widgets.
@@ -159,11 +158,13 @@ class App {
   void labelCentered(const std::string& text, Rectangle bounds, float size, Color color,
                      FontWeight weight = FontWeight::Regular);
   /// Headings are cut out of the panel: a hard dark outline behind the glyphs, so a title
-  /// stays legible over grain, brass or chart paper.
+  /// stays legible over a plate, the chart or a note.
   void labelOutlined(const std::string& text, float x, float y, float size, Color color,
                      FontWeight weight = FontWeight::Bold);
   void labelCenteredOutlined(const std::string& text, Rectangle bounds, float size, Color color,
                              FontWeight weight = FontWeight::Bold);
+  void labelTabular(const std::string& text, float x, float y, float size, Color color,
+                    FontWeight weight = FontWeight::Condensed);
   Vector2 measureText(const std::string& text, float size,
                       FontWeight weight = FontWeight::Regular);
   // Greedy word wrap into lines no wider than maxWidth, for tooltips and popups.
@@ -224,6 +225,9 @@ void drawVesselInfoModal();
   float focusMinScale_ = 6.0f;
   bool focusActive_ = false;
   std::string highlightVoyageId_;
+  // The merchantman the player last clicked on the chart. Its nameplate and crossing details
+  // are only shown while it is the selected contact; the rest of the traffic stays unlabelled.
+  std::string selectedVoyageId_;
 
   // Naval selection and the map's move orders. Selection lives on the app rather than in the
   // game state: it is a view concern and is not saved.
@@ -299,17 +303,11 @@ void drawVesselInfoModal();
   bool clickConsumed_ = false;
 
   std::vector<std::string> inbox_;
+  double inboxAtMs_ = 0.0;
+  // Short one-line notices (saved, loaded, order refused). They are drawn as plain text at the
+  // bottom centre of the chart, never as a panel that has to be dismissed.
+  std::vector<std::pair<std::string, double>> notices_;
 
-  /// Toast queue: messages are pushed to the back and consumed front-to-back, each one held
-  /// for its slot before the next is shown, so rapid events are never silently dropped.
-  /// The severity selects the entry's mark and spine colour in the stack.
-  struct ToastEntry {
-    int severity = 0;
-    std::string text;
-    double bornMs = 0.0;
-    double expiresAtMs = 0.0;
-  };
-  std::vector<ToastEntry> toastQueue_;
 
   // --- Presentation state of the rework ----------------------------------------
   // One-shot entrance clocks and hover transitions, keyed per widget.
@@ -319,7 +317,7 @@ void drawVesselInfoModal();
   };
   std::unordered_map<unsigned long long, double> animStart_;
   std::unordered_map<unsigned long long, HoverEase> hoverEase_;
-  // The brass marker every segmented control glides; the shared slot is safe because only
+  // The intent marker every segmented control glides; the shared slot is safe because only
   // one command bar is under the cursor at a time.
   unsigned long long segGlideKey_ = 0;
   float segGlideX_ = 0.0f;
@@ -352,15 +350,6 @@ void drawVesselInfoModal();
   };
   QueuedTooltip queuedTooltip_;
 
-  /// The CS-style kill feed: newest line at the top, each one fading out after a few seconds.
-  struct KillFeedEntry {
-    std::string attacker;
-    std::string victim;
-    bool attackerIsAlly = false;
-    bool victimIsAlly = false;
-    double expiresAtMs = 0.0;
-  };
-  std::vector<KillFeedEntry> killFeed_;
   std::set<int> contestedOwnedPortsLastFrame_;
   // Own assets that have been hit in the last few seconds, so the chart plot can name what
   // is being shot at instead of only announcing that something is.
@@ -370,16 +359,33 @@ void drawVesselInfoModal();
   std::string savePath_;
   bool dataLoaded_ = false;
 
+  // Haze Gray RTS controls & desk state:
+  std::vector<int> controlGroups_[10];
+  bool autoPauseOnDesks_ = true;
+  void drawAfterActionReport();
+
   public:
   void launchTuto(){
-    inbox_.push_back("salut clement");
-    inbox_.push_back("Bienvenue dans bulkhead\n basiquement ce jeux c'est un RTS où tu controles des bateaux et vaisseaux de guerre");
-    inbox_.push_back("En haut tu as toutes tes ressources\n Treasury: basiquement c'est ton argent, tu l'obtiens en faisant du marchandages avec l'option plot (en haut a droite), tu peux aussi obtenir de l'argent passivement en acquiérant des ports, dans les ports tu peux aussi engager des pêcheurs \n Fleet: est le nombre flottes que tu as (prochaines page j'explique toutes le choses sur les flottes) \n Ports: le nombres de ports que tu as \n Research: obtenir des points de recherche pouvoir rechercher des technologies (améliorations des ports, renforcement des bateaux, débloquer de nouveaux bateaux...) \n Voyages: combien de voyages sont en cours");
-    inbox_.push_back("Les bateaux il y a 2 types de bateaux: \n Les bateaux de marchandises: Ils permettent de faire du commerce entre des pays, le problème quand un bateaux marchandent il est occupé et ne peux pas être utilisé pour d'autres voyages \n Bateaux de guerre: Il existe plein de type de bateaux tu commences au début avec plein de bateaux de guerre mais tu devra en débloquer de nouveaux avec les recherches, les bateaux sont formés avec des shipyard qui sont des modules qu'on installent sur les ports qu'on obtien \n - chaque bateaux a de la vie et des armements \n - tu peux choisir pour l'attaque \n  = light->autorise que les attaques légères  \n  = medium->autorise que les attaques moyennes \n  = heavy->autorise que les attaques lourdes \n auto->mix des 3 précédents \n tu peux aussi réparer tes bateaux proches de tes ports");
-    inbox_.push_back("tu peux aussi engager des amirals pour groupes tes bateaux et boosté tes flottes");
-    inbox_.push_back("Il y a aussi un onglet index qui rappelle tout ce que tu as");
-    inbox_.push_back("C'EST QU'UNE BETA DONC C SUR Y A QUE DES BUGS");
-    inbox_.push_back("amuse toi bien");
+    inboxAtMs_ = nowMs_;
+    // Six coach cards, one verb each. The old eight-message briefing was a wall of prose that a
+    // first-time player scrolled past; a card that names one action and how to do it can be
+    // read in the second before the player tries it.
+    inbox_.push_back(
+        "SELECT  -  Click a hull to take command; shift-click adds more to the force.");
+    inbox_.push_back(
+        "MOVE  -  Right-click open water and the force plots a course there. The dotted line is "
+        "the course; the arrow shows where the order lands.");
+    inbox_.push_back(
+        "ATTACK  -  Right-click a hostile hull to engage. H holds, R returns, E engages.");
+    inbox_.push_back(
+        "BESIEGE  -  Right-click a rival harbour. Its battery fires first, so bring more hulls "
+        "than it has guns.");
+    inbox_.push_back(
+        "RESEARCH  -  Spend points at the Research desk. Only technology with a real effect is "
+        "offered; anything marked PLANNED changes nothing yet.");
+    inbox_.push_back(
+        "HARBOUR  -  Click your own port for repairs, modules and the slipway. Hulls heal "
+        "alongside your own quays, not in open water.");
   }
 };
 

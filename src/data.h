@@ -110,7 +110,7 @@ struct Port {
   std::vector<PortModules> modules;
   int totalSlotAvailable = 0;
 
-  int maxFisher = 2;
+  int maxFisher = 1;
   int activeFisher = 0;
 
   bool hasModule(int id) const {

@@ -53,12 +53,19 @@ class MapView {
   void drawWorld() const;
   /// Coastline rings in unprojected longitude/latitude coordinates for the radar inset.
   const std::vector<std::vector<Vector2>>& coastRingsForRadar() const { return coastRings_; }
+  /// Land and lake triangles in longitude/latitude coordinates, for a filled radar inset.
+  const std::vector<Vector2>& landTrianglesForRadar() const { return landTriangles_; }
+  const std::vector<Vector2>& lakeTrianglesForRadar() const { return lakeTriangles_; }
 
   /// Draws a route polyline, cut at the antimeridian so it never runs back across the map.
   void drawRoute(const std::vector<LatLng>& points, Color color, float thickness,
                  bool dashed) const;
 
  private:
+  /// The furthest the chart may zoom out: exactly one world wide, so the whole globe fits but
+  /// never repeats across the screen.
+  float minScale() const;
+
   /// Projection with no wrapping: x and y are degrees, and x may sit outside [-180, 180].
   Vector2 rawProject(double lng, double lat) const;
 
@@ -67,7 +74,7 @@ class MapView {
 
   Rectangle viewport_{0.0f, 0.0f, 1280.0f, 720.0f};
   LatLng center_{20.0, 0.0};
-  float scale_ = 3.0f;  // pixels per degree
+  float scale_ = 12.0f;  // pixels per degree; the fixed working zoom
 
   std::vector<Vector2> landTriangles_;   // three vertices per triangle, x = lng, y = lat
   std::vector<std::vector<Vector2>> coastRings_;
